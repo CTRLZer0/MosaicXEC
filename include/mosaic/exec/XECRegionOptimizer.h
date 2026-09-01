@@ -17,6 +17,14 @@
 
 namespace mosaic::exec {
 
+struct XECRegionOptimizationOptions {
+    /// Registers that the embedding guarantees are architecturally observable
+    /// at a fused-region boundary. The conservative default preserves all XIR
+    /// registers. A translator/emulator may narrow this only when omitted XIR
+    /// registers are true temporaries rather than guest-visible state.
+    uint32_t boundaryLiveRegisterMask = 0xffffffffU;
+};
+
 struct XECRegionOptimizationStats {
     size_t optimizedRegions = 0;
     size_t originalOperations = 0;
@@ -28,8 +36,9 @@ struct XECRegionOptimizationStats {
 /// Refines dynamic pure regions produced by XECCompiler.
 ///
 /// Safety contract:
-/// - all architectural registers are considered live at each region boundary;
-/// - only overwritten pure writes and Nops may disappear;
+/// - registers selected by boundaryLiveRegisterMask are preserved exactly;
+/// - the default mask preserves every XIR register;
+/// - only pure work proven dead under that contract may disappear;
 /// - partial instruction budgets still execute through the scalar fallback;
 /// - no executable memory or host code is generated.
 ///
@@ -38,6 +47,7 @@ struct XECRegionOptimizationStats {
 [[nodiscard]] bool optimizeXECCompiledRegions(
     XECCompiledProgram& program,
     XECRegionOptimizationStats& stats,
-    std::string& diagnostic);
+    std::string& diagnostic,
+    XECRegionOptimizationOptions options = {});
 
 }  // namespace mosaic::exec
