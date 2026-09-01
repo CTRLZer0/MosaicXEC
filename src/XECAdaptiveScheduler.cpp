@@ -84,4 +84,23 @@ std::optional<XECCostEstimate> XECAdaptiveScheduler::estimate(
     return costModel_.estimate(key, variant, backend, contextCount);
 }
 
+std::optional<XECAdaptiveSchedulerEvidence> XECAdaptiveScheduler::snapshotEvidence(
+    XECWorkloadKey key) const {
+    const auto profilerEvidence = profiler_.snapshotEvidence(key);
+    if (!profilerEvidence.has_value()) return std::nullopt;
+    return XECAdaptiveSchedulerEvidence{
+        .profiler = *profilerEvidence,
+        .costs = costModel_.snapshotEvidence(key),
+    };
+}
+
+bool XECAdaptiveScheduler::restoreEvidence(
+    XECWorkloadKey key,
+    const XECAdaptiveSchedulerEvidence& evidence,
+    uint64_t costSampleCap) {
+    if (!profiler_.snapshot(key).has_value()) return false;
+    if (!costModel_.restoreEvidence(key, evidence.costs, costSampleCap)) return false;
+    return profiler_.restoreEvidence(key, evidence.profiler);
+}
+
 }  // namespace mosaic::exec

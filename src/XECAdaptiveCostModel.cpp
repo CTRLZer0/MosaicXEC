@@ -44,6 +44,40 @@ constexpr std::array<XECSubmissionBackend, 2> kSubmissions = {
     XECSubmissionBackend::Metal4,
 };
 
+[[nodiscard]] bool validVariant(XECBackendVariant variant) noexcept {
+    return variant == XECBackendVariant::CPU ||
+           variant == XECBackendVariant::MetalHot ||
+           variant == XECBackendVariant::MetalDataflow ||
+           variant == XECBackendVariant::MetalStitched;
+}
+
+[[nodiscard]] bool validSubmission(XECSubmissionBackend backend) noexcept {
+    return backend == XECSubmissionBackend::CPU ||
+           backend == XECSubmissionBackend::ClassicMetal ||
+           backend == XECSubmissionBackend::Metal4;
+}
+
+[[nodiscard]] bool finiteNonNegative(double value) noexcept {
+    return std::isfinite(value) && value >= 0.0;
+}
+
+[[nodiscard]] uint64_t cappedSamples(uint64_t samples, uint64_t cap) noexcept {
+    return cap == 0 ? samples : std::min(samples, cap);
+}
+
+[[nodiscard]] double mergeEstimate(double current, uint64_t currentSamples,
+                                   double historical, uint64_t historicalSamples) noexcept {
+    if (historicalSamples == 0) return current;
+    if (currentSamples == 0) return historical;
+    const long double lhs = static_cast<long double>(current) *
+                            static_cast<long double>(currentSamples);
+    const long double rhs = static_cast<long double>(historical) *
+                            static_cast<long double>(historicalSamples);
+    const long double denominator = static_cast<long double>(currentSamples) +
+                                    static_cast<long double>(historicalSamples);
+    return static_cast<double>((lhs + rhs) / denominator);
+}
+
 [[nodiscard]] XECMetalBackendAvailability availabilityFor(
     XECSubmissionBackend backend,
     const XECVariantAvailability& availability) noexcept {
@@ -213,6 +247,113 @@ std::optional<XECCostEstimate> XECAdaptiveCostModel::estimate(
         .compilationNanoseconds = compileCost,
         .compilationSamples = compileSamples,
     };
+}
+
+XECAdaptiveCostEvidence XECAdaptiveCostModel::snapshotEvidence(
+    XECWorkloadKey workload) const {
+    XECAdaptiveCostEvidence result;
+    std::shared_lock lock(mutex_);
+    for (const auto& [key, stats] : samples_) {
+        if (!(key.workload == workload) || stats.samples == 0) continue;
+        result.executionSamples.push_back({
+            .variant = key.variant,
+            .submissionBackend = key.submissionBackend,
+            .contextBucket = key.contextBucket,
+            .samples = stats.samples,
+            .estimatedBatchNanoseconds = stats.ewmaNanoseconds,
+            .estimatedSubmissionNanoseconds = stats.ewmaSubmissionNanoseconds,
+            .estimatedQueueNanoseconds = stats.ewmaQueueNanoseconds,
+            .estimatedGPUNanoseconds = stats.ewmaGPUNanoseconds,
+            .bestBatchNanoseconds = stats.bestNanoseconds,
+        });
+    }
+    for (const auto& [key, stats] : compileCosts_) {
+        if (!(key.workload == workload) || stats.samples == 0) continue;
+        result.compilationSamples.push_back({
+            .variant = key.variant,
+            .samples = stats.samples,
+            .estimatedNanoseconds = stats.ewmaNanoseconds,
+        });
+    }
+    std::sort(result.executionSamples.begin(), result.executionSamples.end(),
+              [](const auto& lhs, const auto& rhs) {
+                  if (lhs.variant != rhs.variant)
+                      return static_cast<uint8_t>(lhs.variant) < static_cast<uint8_t>(rhs.variant);
+                  if (lhs.submissionBackend != rhs.submissionBackend)
+                      return static_cast<uint8_t>(lhs.submissionBackend) <
+                             static_cast<uint8_t>(rhs.submissionBackend);
+                  return lhs.contextBucket < rhs.contextBucket;
+              });
+    std::sort(result.compilationSamples.begin(), result.compilationSamples.end(),
+              [](const auto& lhs, const auto& rhs) {
+                  return static_cast<uint8_t>(lhs.variant) < static_cast<uint8_t>(rhs.variant);
+              });
+    return result;
+}
+
+bool XECAdaptiveCostModel::restoreEvidence(
+    XECWorkloadKey workload,
+    const XECAdaptiveCostEvidence& evidence,
+    uint64_t sampleCap) {
+    for (const auto& sample : evidence.executionSamples) {
+        if (!validVariant(sample.variant) || !validSubmission(sample.submissionBackend) ||
+            sample.contextBucket == 0 || sample.samples == 0 ||
+            ((sample.variant == XECBackendVariant::CPU) !=
+             (sample.submissionBackend == XECSubmissionBackend::CPU)) ||
+            !finiteNonNegative(sample.estimatedBatchNanoseconds) ||
+            sample.estimatedBatchNanoseconds == 0.0 ||
+            !finiteNonNegative(sample.estimatedSubmissionNanoseconds) ||
+            !finiteNonNegative(sample.estimatedQueueNanoseconds) ||
+            !finiteNonNegative(sample.estimatedGPUNanoseconds))
+            return false;
+    }
+    for (const auto& sample : evidence.compilationSamples) {
+        if (!validVariant(sample.variant) || sample.variant == XECBackendVariant::CPU ||
+            sample.samples == 0 || !finiteNonNegative(sample.estimatedNanoseconds) ||
+            sample.estimatedNanoseconds == 0.0)
+            return false;
+    }
+
+    std::unique_lock lock(mutex_);
+    for (const auto& sample : evidence.executionSamples) {
+        const uint64_t incoming = cappedSamples(sample.samples, sampleCap);
+        auto& stats = samples_[{workload, sample.variant,
+                                sample.submissionBackend, sample.contextBucket}];
+        const uint64_t previous = stats.samples;
+        stats.ewmaNanoseconds = mergeEstimate(
+            stats.ewmaNanoseconds, previous,
+            sample.estimatedBatchNanoseconds, incoming);
+        stats.ewmaSubmissionNanoseconds = mergeEstimate(
+            stats.ewmaSubmissionNanoseconds, previous,
+            sample.estimatedSubmissionNanoseconds, incoming);
+        stats.ewmaQueueNanoseconds = mergeEstimate(
+            stats.ewmaQueueNanoseconds, previous,
+            sample.estimatedQueueNanoseconds, incoming);
+        stats.ewmaGPUNanoseconds = mergeEstimate(
+            stats.ewmaGPUNanoseconds, previous,
+            sample.estimatedGPUNanoseconds, incoming);
+        if (sample.bestBatchNanoseconds != 0) {
+            stats.bestNanoseconds = stats.bestNanoseconds == 0
+                ? sample.bestBatchNanoseconds
+                : std::min(stats.bestNanoseconds, sample.bestBatchNanoseconds);
+        }
+        stats.samples = previous > std::numeric_limits<uint64_t>::max() - incoming
+            ? std::numeric_limits<uint64_t>::max()
+            : previous + incoming;
+    }
+
+    for (const auto& sample : evidence.compilationSamples) {
+        const uint64_t incoming = cappedSamples(sample.samples, sampleCap);
+        auto& stats = compileCosts_[{workload, sample.variant}];
+        const uint64_t previous = stats.samples;
+        stats.ewmaNanoseconds = mergeEstimate(
+            stats.ewmaNanoseconds, previous,
+            sample.estimatedNanoseconds, incoming);
+        stats.samples = previous > std::numeric_limits<uint64_t>::max() - incoming
+            ? std::numeric_limits<uint64_t>::max()
+            : previous + incoming;
+    }
+    return true;
 }
 
 XECAdaptiveDecision XECAdaptiveCostModel::decide(

@@ -68,6 +68,42 @@ std::optional<XECWorkloadTelemetry> XECProfiler::snapshot(
     return found->second;
 }
 
+std::optional<XECProfilerEvidence> XECProfiler::snapshotEvidence(
+    XECWorkloadKey key) const {
+    std::shared_lock lock(mutex_);
+    const auto found = workloads_.find(key);
+    if (found == workloads_.end()) return std::nullopt;
+    const auto& telemetry = found->second;
+    return XECProfilerEvidence{
+        .executionCount = telemetry.executionCount,
+        .executedInstructions = telemetry.executedInstructions,
+        .cpuExecutions = telemetry.cpuExecutions,
+        .metalExecutions = telemetry.metalExecutions,
+        .maximumReadyContexts = telemetry.maximumReadyContexts,
+    };
+}
+
+bool XECProfiler::restoreEvidence(
+    XECWorkloadKey key,
+    const XECProfilerEvidence& evidence) {
+    std::unique_lock lock(mutex_);
+    const auto found = workloads_.find(key);
+    if (found == workloads_.end()) return false;
+
+    auto& telemetry = found->second;
+    telemetry.executionCount = xecSaturatingAdd<uint64_t>(
+        telemetry.executionCount, evidence.executionCount);
+    telemetry.executedInstructions = xecSaturatingAdd<uint64_t>(
+        telemetry.executedInstructions, evidence.executedInstructions);
+    telemetry.cpuExecutions = xecSaturatingAdd<uint64_t>(
+        telemetry.cpuExecutions, evidence.cpuExecutions);
+    telemetry.metalExecutions = xecSaturatingAdd<uint64_t>(
+        telemetry.metalExecutions, evidence.metalExecutions);
+    telemetry.maximumReadyContexts = std::max(
+        telemetry.maximumReadyContexts, evidence.maximumReadyContexts);
+    return true;
+}
+
 std::optional<XECBlockTelemetry> XECProfiler::snapshot(XECBlockKey key) const {
     const auto workload = snapshot(xecWorkloadKey(key));
     if (!workload.has_value()) return std::nullopt;

@@ -15,10 +15,12 @@ add_library(mosaicxec_core
     src/XIRMemoryFootprint.cpp
     src/XECHostServices.cpp
     src/XECTranslationCache.cpp
+    src/XECTranslationImage.cpp
     src/XECExecutor.cpp
     src/XECProfiler.cpp
     src/XECAdaptiveCostModel.cpp
     src/XECAdaptiveScheduler.cpp
+    src/XECPersistentState.cpp
     src/XECBatchGeometry.cpp
     src/XECHotBlockAdmission.cpp
     src/XECInFlightOwnership.cpp

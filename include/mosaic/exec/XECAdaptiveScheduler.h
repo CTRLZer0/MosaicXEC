@@ -32,6 +32,11 @@ struct XECAdaptiveExecutionSample {
     XECExecutionTiming timing{};
 };
 
+struct XECAdaptiveSchedulerEvidence {
+    XECProfilerEvidence profiler{};
+    XECAdaptiveCostEvidence costs{};
+};
+
 class XECAdaptiveScheduler {
 public:
     explicit XECAdaptiveScheduler(XECAdaptiveSchedulerConfig config = {});
@@ -63,6 +68,15 @@ public:
         XECBackendVariant variant,
         XECSubmissionBackend backend,
         size_t contextCount) const;
+
+    [[nodiscard]] std::optional<XECAdaptiveSchedulerEvidence> snapshotEvidence(
+        XECWorkloadKey key) const;
+    /// Restores factual history into an already-registered workload. The
+    /// current scheduler still recomputes backend policy from the restored data.
+    [[nodiscard]] bool restoreEvidence(
+        XECWorkloadKey key,
+        const XECAdaptiveSchedulerEvidence& evidence,
+        uint64_t costSampleCap = 16);
 
     // Existing block-oriented API remains source compatible.
     [[nodiscard]] bool registerBlock(XECBlockKey key,
