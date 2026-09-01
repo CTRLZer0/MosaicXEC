@@ -36,6 +36,10 @@ Capabilities queryGPUExecutionCapabilities() {
     result.runtimeMetalCompilation = true;
     result.asynchronousCompilation = true;
     result.sharedStorage = true;
+    // Shared storage is an API property; unifiedMemory captures the physical
+    // CPU/GPU memory topology that matters to zero-copy execution economics.
+    if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *))
+        result.unifiedMemory = device.hasUnifiedMemory;
     result.hotBlockCompilation = true;
     result.deviceName = metalDeviceName(device);
     if (@available(macOS 10.14, iOS 12.0, tvOS 12.0, *)) {
