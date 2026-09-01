@@ -26,6 +26,7 @@ add_library(mosaicxec_core
     src/XECCanonicalKernelPlan.cpp
     src/XECVectorState.cpp
     src/XECVectorKernelExecutor.cpp
+    src/XECPackedSIMDExecutor.cpp
     src/XECStaticStencil.cpp
     src/XECProfiler.cpp
     src/XECAdaptiveCostModel.cpp
@@ -216,4 +217,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_canonical_kernel_plan_contracts tests/canonical_kernel_plan_contracts.cpp)
     target_link_libraries(mosaicxec_canonical_kernel_plan_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_canonical_kernel_plan_contracts COMMAND mosaicxec_canonical_kernel_plan_contracts)
+
+    add_executable(mosaicxec_packed_vector_state_contracts tests/packed_vector_state_contracts.cpp)
+    target_link_libraries(mosaicxec_packed_vector_state_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_packed_vector_state_contracts COMMAND mosaicxec_packed_vector_state_contracts)
 endif()
