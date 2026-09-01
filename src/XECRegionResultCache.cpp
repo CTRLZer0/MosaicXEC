@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <bit>
+#include <limits>
+#include <vector>
 
 #include <mosaic/exec/XIRLiveness.h>
 
@@ -47,6 +49,17 @@ template <typename EntryT>
     return true;
 }
 
+[[nodiscard]] XIRInstruction expandFastOperation(
+    const XECFastOperation& operation) noexcept {
+    return {
+        .opcode = operation.opcode,
+        .destination = operation.destination,
+        .source0 = operation.source0,
+        .source1 = operation.source1,
+        .immediate = operation.immediate,
+    };
+}
+
 }  // namespace
 
 bool prepareXECRegionResultCaching(XECCompiledProgram& program,
@@ -63,40 +76,56 @@ bool prepareXECRegionResultCaching(XECCompiledProgram& program,
     // previous live-out contract rather than trying to mutate them in place.
     program.executionPlanIdentity = nextExecutionPlanIdentity();
 
-    for (auto& region : program.regions) {
-        region.resultCacheEligible = false;
-        region.liveInRegisterMask = 0;
-        region.liveOutRegisterMask = boundaryLiveRegisterMask;
+    try {
+        std::vector<XIRInstruction> optimizedView;
+        for (auto& region : program.regions) {
+            region.resultCacheEligible = false;
+            region.liveInRegisterMask = 0;
+            region.liveOutRegisterMask = boundaryLiveRegisterMask;
 
-        if (region.constant || region.operationCount == 0) continue;
-        if (region.startPC > program.instructions.size() ||
-            region.instructionCount > program.instructions.size() - region.startPC) {
-            diagnostic = "result-cache region metadata is out of bounds";
-            program.executionPlanIdentity = 0;
-            return false;
+            if (region.constant || region.operationCount == 0) continue;
+            if (region.operationOffset > program.fastOperations.size() ||
+                region.operationCount > program.fastOperations.size() - region.operationOffset) {
+                diagnostic = "result-cache optimized operation range is out of bounds";
+                program.executionPlanIdentity = 0;
+                return false;
+            }
+
+            // Reuse the canonical XIR liveness engine on a temporary view of the
+            // *optimized* operations. This drops dependencies severed by folding
+            // or dead-write elimination without introducing a second dataflow
+            // implementation into the result-cache layer.
+            optimizedView.clear();
+            optimizedView.reserve(region.operationCount);
+            for (uint32_t index = 0; index < region.operationCount; ++index) {
+                optimizedView.push_back(expandFastOperation(
+                    program.fastOperations[region.operationOffset + index]));
+            }
+
+            const auto liveness = buildXIRLivenessPlan(
+                optimizedView,
+                {
+                    .liveOutRegisterMask = boundaryLiveRegisterMask,
+                    .predicateLiveOut = false,
+                    .preservePreciseObservationState = false,
+                });
+            if (!liveness.succeeded()) {
+                diagnostic = liveness.diagnostic.empty()
+                    ? "failed to compute optimized pure-region live inputs for result caching"
+                    : liveness.diagnostic;
+                program.executionPlanIdentity = 0;
+                return false;
+            }
+
+            region.liveInRegisterMask = liveness.plan.liveInRegisterMask;
+            region.resultCacheEligible = true;
         }
-
-        const auto source = std::span<const XIRInstruction>(program.instructions)
-            .subspan(region.startPC, region.instructionCount);
-        const auto liveness = buildXIRLivenessPlan(
-            source,
-            {
-                .liveOutRegisterMask = boundaryLiveRegisterMask,
-                .predicateLiveOut = false,
-                .preservePreciseObservationState = false,
-            });
-        if (!liveness.succeeded()) {
-            diagnostic = liveness.diagnostic.empty()
-                ? "failed to compute pure-region live inputs for result caching"
-                : liveness.diagnostic;
-            program.executionPlanIdentity = 0;
-            return false;
-        }
-
-        region.liveInRegisterMask = liveness.plan.liveInRegisterMask;
-        region.resultCacheEligible = true;
+        return true;
+    } catch (...) {
+        diagnostic = "allocation failure while preparing XEC region result caching";
+        program.executionPlanIdentity = 0;
+        return false;
     }
-    return true;
 }
 
 XECRegionResultCache::XECRegionResultCache(XECRegionResultCacheConfig config)
