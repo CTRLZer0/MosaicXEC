@@ -71,6 +71,7 @@ void appendIdentity(std::vector<std::byte>& out,
                     const XECPersistentWorkloadIdentity& identity) {
     appendU8(out, static_cast<uint8_t>(identity.kind));
     appendU64(out, identity.contentHash);
+    appendU64(out, identity.sourceIdentityHash);
     appendU64(out, identity.domainHash);
     appendU32(out, identity.semanticVersion);
 }
@@ -111,6 +112,7 @@ struct Reader {
     [[nodiscard]] bool readIdentity(XECPersistentWorkloadIdentity& identity) {
         uint8_t kind = 0;
         if (!readU8(kind) || !readU64(identity.contentHash) ||
+            !readU64(identity.sourceIdentityHash) ||
             !readU64(identity.domainHash) || !readU32(identity.semanticVersion))
             return false;
         identity.kind = static_cast<XECWorkloadKind>(kind);
@@ -123,15 +125,35 @@ struct Reader {
     if (lhs.kind != rhs.kind)
         return static_cast<uint8_t>(lhs.kind) < static_cast<uint8_t>(rhs.kind);
     if (lhs.contentHash != rhs.contentHash) return lhs.contentHash < rhs.contentHash;
+    if (lhs.sourceIdentityHash != rhs.sourceIdentityHash)
+        return lhs.sourceIdentityHash < rhs.sourceIdentityHash;
     if (lhs.domainHash != rhs.domainHash) return lhs.domainHash < rhs.domainHash;
     return lhs.semanticVersion < rhs.semanticVersion;
 }
 
+[[nodiscard]] uint64_t scaledCounter(uint64_t value,
+                                     uint64_t oldExecutions,
+                                     uint64_t newExecutions) noexcept {
+    if (value == 0 || oldExecutions == 0 || oldExecutions == newExecutions)
+        return value;
+    const long double scaled = static_cast<long double>(value) *
+        static_cast<long double>(newExecutions) /
+        static_cast<long double>(oldExecutions);
+    if (scaled >= static_cast<long double>(std::numeric_limits<uint64_t>::max()))
+        return std::numeric_limits<uint64_t>::max();
+    return static_cast<uint64_t>(scaled);
+}
+
 void capProfilerEvidence(XECProfilerEvidence& evidence, uint64_t cap) noexcept {
-    if (cap == 0) return;
-    evidence.executionCount = std::min(evidence.executionCount, cap);
-    evidence.cpuExecutions = std::min(evidence.cpuExecutions, cap);
-    evidence.metalExecutions = std::min(evidence.metalExecutions, cap);
+    if (cap == 0 || evidence.executionCount <= cap) return;
+    const uint64_t oldExecutions = evidence.executionCount;
+    evidence.executedInstructions = scaledCounter(
+        evidence.executedInstructions, oldExecutions, cap);
+    evidence.cpuExecutions = scaledCounter(
+        evidence.cpuExecutions, oldExecutions, cap);
+    evidence.metalExecutions = scaledCounter(
+        evidence.metalExecutions, oldExecutions, cap);
+    evidence.executionCount = cap;
 }
 
 [[nodiscard]] uint64_t saturatingAdd(uint64_t lhs, uint64_t rhs) noexcept {
@@ -145,6 +167,7 @@ void capProfilerEvidence(XECProfilerEvidence& evidence, uint64_t cap) noexcept {
 size_t XECPersistentWorkloadIdentityHash::operator()(
     const XECPersistentWorkloadIdentity& key) const noexcept {
     size_t hash = static_cast<size_t>(key.contentHash);
+    hash = mixHash(hash, static_cast<size_t>(key.sourceIdentityHash));
     hash = mixHash(hash, static_cast<size_t>(key.domainHash));
     hash = mixHash(hash, static_cast<size_t>(key.semanticVersion));
     return mixHash(hash, static_cast<size_t>(key.kind));
@@ -160,11 +183,13 @@ XECPersistentWorkloadIdentity makeXECPersistentWorkloadIdentity(
     XECWorkloadKind kind,
     std::span<const XIRInstruction> program,
     uint64_t domainHash,
-    uint32_t semanticVersion) noexcept {
+    uint32_t semanticVersion,
+    uint64_t sourceIdentityHash) noexcept {
     if (!validKind(kind) || program.empty() || semanticVersion == 0) return {};
     return {
         .kind = kind,
         .contentHash = hashXIRContent(program),
+        .sourceIdentityHash = sourceIdentityHash,
         .domainHash = domainHash,
         .semanticVersion = semanticVersion,
     };
@@ -290,8 +315,10 @@ bool XECPersistentState::captureTransitions(
             diagnostic = "persistent trace transition limit reached";
             return false;
         }
+        // snapshotEdges() is cumulative. Keep the strongest cumulative snapshot
+        // instead of adding it again on every checkpoint.
         for (const auto& [key, executions] : pending)
-            transitions_[key] = saturatingAdd(transitions_[key], executions);
+            transitions_[key] = std::max(transitions_[key], executions);
         return true;
     } catch (...) {
         diagnostic = "allocation failure while capturing trace transitions";
@@ -339,12 +366,14 @@ size_t XECPersistentState::restoreTransitions(
 }
 
 bool XECPersistentState::erase(XECPersistentWorkloadIdentity identity) {
-    const bool erased = records_.erase(identity) != 0;
+    bool erased = records_.erase(identity) != 0;
     for (auto it = transitions_.begin(); it != transitions_.end();) {
-        if (it->first.from == identity || it->first.to == identity)
+        if (it->first.from == identity || it->first.to == identity) {
             it = transitions_.erase(it);
-        else
+            erased = true;
+        } else {
             ++it;
+        }
     }
     return erased;
 }
@@ -388,6 +417,12 @@ bool XECPersistentState::serialize(std::vector<std::byte>& blob,
             return identityLess(lhs->first.to, rhs->first.to);
         });
 
+        if (orderedRecords.size() > std::numeric_limits<uint32_t>::max() ||
+            orderedTransitions.size() > std::numeric_limits<uint32_t>::max()) {
+            diagnostic = "persistent state exceeds format count limits";
+            return false;
+        }
+
         for (const auto byte : kMagic) appendU8(blob, byte);
         appendU32(blob, kXECPersistentStateFormatVersion);
         appendU32(blob, static_cast<uint32_t>(orderedRecords.size()));
@@ -398,7 +433,11 @@ bool XECPersistentState::serialize(std::vector<std::byte>& blob,
             if (record.evidence.costs.executionSamples.size() >
                     limits_.maxExecutionSamplesPerRecord ||
                 record.evidence.costs.compilationSamples.size() >
-                    limits_.maxCompilationSamplesPerRecord) {
+                    limits_.maxCompilationSamplesPerRecord ||
+                record.evidence.costs.executionSamples.size() >
+                    std::numeric_limits<uint32_t>::max() ||
+                record.evidence.costs.compilationSamples.size() >
+                    std::numeric_limits<uint32_t>::max()) {
                 diagnostic = "persistent record exceeds serialization limits";
                 blob.clear();
                 return false;
@@ -532,6 +571,11 @@ bool XECPersistentState::deserialize(
                 return false;
             }
             evidence.profiler.maximumReadyContexts = static_cast<size_t>(readyContexts);
+            if (evidence.profiler.cpuExecutions > evidence.profiler.executionCount ||
+                evidence.profiler.metalExecutions > evidence.profiler.executionCount) {
+                diagnostic = "persistent profiler counters are inconsistent";
+                return false;
+            }
 
             uint32_t executionCount = 0;
             if (!reader.readU32(executionCount) ||
