@@ -7,7 +7,8 @@
 #include <mosaic/exec/XECRegionResultCache.h>
 
 #include <bit>
-#include <limits>
+
+#include <mosaic/exec/XIRLiveness.h>
 
 namespace mosaic::exec {
 namespace {
@@ -22,7 +23,8 @@ namespace {
     return hash;
 }
 
-[[nodiscard]] bool exactInputsMatch(const XECRegionResultCache::Entry& entry,
+template <typename EntryT>
+[[nodiscard]] bool exactInputsMatch(const EntryT& entry,
                                     uint32_t mask,
                                     const XECMachineState& state) noexcept {
     while (mask != 0) {
@@ -34,6 +36,49 @@ namespace {
 }
 
 }  // namespace
+
+bool prepareXECRegionResultCaching(XECCompiledProgram& program,
+                                   uint32_t boundaryLiveRegisterMask,
+                                   std::string& diagnostic) {
+    diagnostic.clear();
+    if (program.empty() || program.regionByPC.size() != program.instructions.size()) {
+        diagnostic = "result-cache preparation requires a structurally compiled XEC program";
+        return false;
+    }
+
+    for (auto& region : program.regions) {
+        region.resultCacheEligible = false;
+        region.liveInRegisterMask = 0;
+        region.liveOutRegisterMask = boundaryLiveRegisterMask;
+
+        if (region.constant || region.operationCount == 0) continue;
+        if (region.startPC > program.instructions.size() ||
+            region.instructionCount > program.instructions.size() - region.startPC) {
+            diagnostic = "result-cache region metadata is out of bounds";
+            return false;
+        }
+
+        const auto source = std::span<const XIRInstruction>(program.instructions)
+            .subspan(region.startPC, region.instructionCount);
+        const auto liveness = buildXIRLivenessPlan(
+            source,
+            {
+                .liveOutRegisterMask = boundaryLiveRegisterMask,
+                .predicateLiveOut = false,
+                .preservePreciseObservationState = false,
+            });
+        if (!liveness.succeeded()) {
+            diagnostic = liveness.diagnostic.empty()
+                ? "failed to compute pure-region live inputs for result caching"
+                : liveness.diagnostic;
+            return false;
+        }
+
+        region.liveInRegisterMask = liveness.plan.liveInRegisterMask;
+        region.resultCacheEligible = true;
+    }
+    return true;
+}
 
 XECRegionResultCache::XECRegionResultCache(XECRegionResultCacheConfig config)
     : config_(config) {
