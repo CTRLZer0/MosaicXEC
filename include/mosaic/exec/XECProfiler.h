@@ -21,6 +21,14 @@
 
 namespace mosaic::exec {
 
+struct XECProfilerEvidence {
+    uint64_t executionCount = 0;
+    uint64_t executedInstructions = 0;
+    uint64_t cpuExecutions = 0;
+    uint64_t metalExecutions = 0;
+    size_t maximumReadyContexts = 0;
+};
+
 struct XECWorkloadTelemetry {
     XECWorkloadKey key;
     XIRProgramProfile profile;
@@ -57,6 +65,12 @@ public:
 
     [[nodiscard]] std::optional<XECWorkloadTelemetry> snapshot(
         XECWorkloadKey key) const;
+    [[nodiscard]] std::optional<XECProfilerEvidence> snapshotEvidence(
+        XECWorkloadKey key) const;
+    /// Merges factual historical counters into an already-registered workload.
+    /// Residency is deliberately excluded because it is process-local state.
+    [[nodiscard]] bool restoreEvidence(XECWorkloadKey key,
+                                       const XECProfilerEvidence& evidence);
     [[nodiscard]] size_t workloadCount() const;
     void clear();
 
