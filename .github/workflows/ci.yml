@@ -22,3 +22,11 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Install package
+        run: cmake --install build --prefix "${{ github.workspace }}/install"
+      - name: Configure external consumer
+        run: cmake -S tests/package-consumer -B consumer -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
+      - name: Build external consumer
+        run: cmake --build consumer --parallel
+      - name: Run external consumer
+        run: ./consumer/mosaicxec_package_consumer
