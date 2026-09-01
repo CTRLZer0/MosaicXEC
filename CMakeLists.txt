@@ -158,6 +158,10 @@ if(MOSAICXEC_BUILD_BENCHMARKS)
     target_link_libraries(mosaicxec-cpu-bench PRIVATE mosaicxec::core)
     mosaicxec_warnings(mosaicxec-cpu-bench)
 
+    add_executable(mosaicxec-vector-bench tools/xec-vector-bench/main.cpp)
+    target_link_libraries(mosaicxec-vector-bench PRIVATE mosaicxec::core)
+    mosaicxec_warnings(mosaicxec-vector-bench)
+
     if(TARGET mosaicxec_metal)
         add_executable(mosaicxec-bench tools/xec-bench/main.cpp)
         target_link_libraries(mosaicxec-bench PRIVATE mosaicxec::core mosaicxec::metal)
