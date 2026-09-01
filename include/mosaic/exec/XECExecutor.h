@@ -8,6 +8,7 @@
  * bounded superinstructions and predecoded straight-line regions. No runtime
  * CPU machine code is generated.
  * Changelog:
+ * - 2026-09-01: add session-unique plan identity for guarded memoization.
  * - 2026-09-01: expose optimized region live sets for guarded result caching.
  * - 2026-09-01: add liveness-driven XIR elision/folding metrics.
  * - 2026-09-01: add predecoded pure regions and constant-region collapse.
@@ -83,6 +84,9 @@ struct XECCompiledProgram {
     uint32_t fusedRegionCount = 0;
     uint32_t constantRegionCount = 0;
     uint64_t fusedInstructionCount = 0;
+    /// Session-local identity assigned at compile time. It is never serialized
+    /// and exists only to keep process-local memoization exact across plans.
+    uint64_t executionPlanIdentity = 0;
     /// Original pure XIR instructions proven unnecessary at runtime.
     uint64_t elidedInstructionCount = 0;
     /// Retained operations whose result was reduced to MoveImmediate.
