@@ -1,47 +1,41 @@
 # MosaicXEC
 
-**MosaicXEC (eXecution Compilation)** is an experimental, reusable heterogeneous execution backend for dynamic guest-code workloads such as emulators, virtual machines, binary translators, language runtimes, compatibility layers, and Mosaic itself.
+MosaicXEC is a standalone heterogeneous execution infrastructure extracted from Mosaic's experimental XEC work.
 
-The project originated in the experimental XEC work developed in [`CTRLZer0/Mosaic` pull request #35](https://github.com/CTRLZer0/Mosaic/pull/35). That pull request remains intact; this repository is the standalone home for continued backend development.
+The engine accepts validated XIR from reusable frontend/DBT contracts and provides portable CPU execution, translation caching, trace formation, adaptive scheduling telemetry, bounded hot-block admission, in-flight ownership and guest-memory hazard tracking. On Apple platforms an optional Metal backend can consume the same execution state through externally supplied host services.
 
-## Goals
+## Embedding model
 
-- expose a host-independent execution core rather than a Mosaic-specific subsystem;
-- keep one fixed-width intermediate representation (**XIR**) shared by CPU and accelerator tiers;
-- provide adaptive, measured backend selection instead of assuming GPU execution is faster;
-- support generational invalidation for self-modifying and dynamic guest code;
-- make CPU execution, Metal execution, tracing, profiling, and translation-cache components independently reusable;
-- require no jailbreak, private API, or unrestricted executable-memory mapping;
-- remain suitable for AOT-hosted applications and public Apple platform mechanisms.
-
-## Architecture
+MosaicXEC is designed to be imported by compatibility layers, emulators, virtual CPUs, language runtimes and other applications. The host owns product lifecycle and platform resources; MosaicXEC owns execution semantics and backend policy.
 
 ```text
-host frontend / emulator / runtime / Mosaic adapter
-                     |
-                  XEC API
-                     |
-                    XIR
-                     |
- validation / effects / liveness / dataflow
-                     |
- translation cache + edge profiler + trace planner
-                     |
-       adaptive profiler / cost model / scheduler
-          /              |               \
-     CPU XEC        Metal tiers       future tiers
+host / emulator / runtime
+        |
+  host services + DBT/frontend
+        |
+      XIR
+        |
+ translation cache + traces
+        |
+ profiler + adaptive scheduler
+       / \
+   CPU XEC  accelerator tiers
 ```
 
-The **host owns guest decoding and integration policy**. MosaicXEC owns backend-neutral XIR analysis, execution planning, telemetry, scheduling, and accelerator execution.
+Mosaic consumes the project as external infrastructure while retaining its existing deep runtime adapters. In particular, Mosaic remains the owner of its process-wide Metal device and injects that device into MosaicXEC rather than allowing the backend to create a second one.
 
-## Integration model
+## Targets
 
-MosaicXEC is intended to be embedded as a library. A host provides a frontend that lowers its guest ISA or bytecode into XIR, supplies guest memory/context storage, and feeds invalidation events into the generational translation layer. The same backend can therefore serve an emulator, DBT runtime, language VM, compatibility layer, or Mosaic without carrying Mosaic-specific loader/process/UI dependencies.
+- `mosaicxec::core` — XIR, CPU execution, cache/traces, scheduler, hazards, Virtual JIT metadata/gateway contracts.
+- `mosaicxec::dbt` — optional reusable guest decoder-to-XIR frontend contract.
+- `mosaicxec::metal` — optional Apple Metal execution backend (under extraction).
+
+MosaicXEC uses public platform mechanisms only. Virtual JIT regions are logical guest execution metadata backed by host non-executable data; the project does not require unrestricted RWX CPU memory, private APIs or jailbreak primitives.
 
 ## Status
 
-Research-grade. The initial standalone port is being extracted from Mosaic PR #35 and deliberately separates reusable backend code from Mosaic loader, process, graphics-ownership, UI, and launch-policy integrations.
+Research-grade / draft. Active extraction continues from `CTRLZer0/Mosaic#35` in `CTRLZer0/MosaicXEC#1`.
 
 ## License
 
-AGPL-3.0.
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`).

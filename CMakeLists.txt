@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 project(MosaicXEC VERSION 0.1.0 LANGUAGES CXX)
 
 option(MOSAICXEC_BUILD_TESTS "Build MosaicXEC contract tests" ON)
+option(MOSAICXEC_BUILD_DBT "Build the reusable DBT frontend contracts" ON)
 option(MOSAICXEC_BUILD_METAL "Build Apple Metal execution tiers" ${APPLE})
 option(MOSAICXEC_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
@@ -14,54 +15,80 @@ add_library(mosaicxec_core
     src/XIRMemoryFootprint.cpp
     src/XECHostServices.cpp
     src/XECTranslationCache.cpp
+    src/XECExecutor.cpp
+    src/XECProfiler.cpp
+    src/XECAdaptiveCostModel.cpp
+    src/XECAdaptiveScheduler.cpp
+    src/XECBatchGeometry.cpp
+    src/XECHotBlockAdmission.cpp
+    src/XECInFlightOwnership.cpp
+    src/XECMemoryHazardTracker.cpp
+    src/XECStitchPlan.cpp
+    src/XECStitchCache.cpp
+    src/XECTraceProfiler.cpp
+    src/XECTracePlanner.cpp
+    src/XECTraceMaterializer.cpp
+    src/XECVirtualJIT.cpp
+    src/XECJITBridge.cpp
+    src/XECARM64Gateway.cpp
 )
 add_library(mosaicxec::core ALIAS mosaicxec_core)
 set_target_properties(mosaicxec_core PROPERTIES EXPORT_NAME core)
-
 target_compile_features(mosaicxec_core PUBLIC cxx_std_20)
-target_include_directories(mosaicxec_core
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-)
+target_include_directories(mosaicxec_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
 
-if(MSVC)
-    target_compile_options(mosaicxec_core PRIVATE /W4)
-    if(MOSAICXEC_WARNINGS_AS_ERRORS)
-        target_compile_options(mosaicxec_core PRIVATE /WX)
+if(MOSAICXEC_BUILD_DBT)
+    add_library(mosaicxec_dbt src/TranslationEngine.cpp)
+    add_library(mosaicxec::dbt ALIAS mosaicxec_dbt)
+    set_target_properties(mosaicxec_dbt PROPERTIES EXPORT_NAME dbt)
+    target_compile_features(mosaicxec_dbt PUBLIC cxx_std_20)
+    target_include_directories(mosaicxec_dbt PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_link_libraries(mosaicxec_dbt PUBLIC mosaicxec::core)
+endif()
+
+function(mosaicxec_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+        if(MOSAICXEC_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        if(MOSAICXEC_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
     endif()
-else()
-    target_compile_options(mosaicxec_core PRIVATE -Wall -Wextra -Wpedantic)
-    if(MOSAICXEC_WARNINGS_AS_ERRORS)
-        target_compile_options(mosaicxec_core PRIVATE -Werror)
-    endif()
+endfunction()
+mosaicxec_warnings(mosaicxec_core)
+if(TARGET mosaicxec_dbt)
+    mosaicxec_warnings(mosaicxec_dbt)
 endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
-
 set(MOSAICXEC_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/MosaicXEC")
-
-configure_package_config_file(
-    cmake/MosaicXECConfig.cmake.in
+configure_package_config_file(cmake/MosaicXECConfig.cmake.in
     "${CMAKE_CURRENT_BINARY_DIR}/MosaicXECConfig.cmake"
-    INSTALL_DESTINATION "${MOSAICXEC_INSTALL_CMAKEDIR}"
-)
+    INSTALL_DESTINATION "${MOSAICXEC_INSTALL_CMAKEDIR}")
 write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/MosaicXECConfigVersion.cmake"
-    VERSION "${PROJECT_VERSION}"
-    COMPATIBILITY SameMajorVersion
-)
+    VERSION "${PROJECT_VERSION}" COMPATIBILITY SameMajorVersion)
 
-install(TARGETS mosaicxec_core EXPORT MosaicXECTargets
+set(_mosaicxec_install_targets mosaicxec_core)
+if(TARGET mosaicxec_dbt)
+    list(APPEND _mosaicxec_install_targets mosaicxec_dbt)
+endif()
+install(TARGETS ${_mosaicxec_install_targets} EXPORT MosaicXECTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(EXPORT MosaicXECTargets
-    FILE MosaicXECTargets.cmake
-    NAMESPACE mosaicxec::
-    DESTINATION "${MOSAICXEC_INSTALL_CMAKEDIR}")
+install(EXPORT MosaicXECTargets FILE MosaicXECTargets.cmake
+    NAMESPACE mosaicxec:: DESTINATION "${MOSAICXEC_INSTALL_CMAKEDIR}")
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/MosaicXECConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/MosaicXECConfigVersion.cmake"
@@ -80,4 +107,12 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_translation_cache_contracts tests/translation_cache_contracts.cpp)
     target_link_libraries(mosaicxec_translation_cache_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_translation_cache_contracts COMMAND mosaicxec_translation_cache_contracts)
+
+    add_executable(mosaicxec_execution_contracts tests/execution_contracts.cpp)
+    target_link_libraries(mosaicxec_execution_contracts PRIVATE mosaicxec::core)
+    if(TARGET mosaicxec_dbt)
+        target_link_libraries(mosaicxec_execution_contracts PRIVATE mosaicxec::dbt)
+        target_compile_definitions(mosaicxec_execution_contracts PRIVATE MOSAICXEC_HAS_DBT=1)
+    endif()
+    add_test(NAME mosaicxec_execution_contracts COMMAND mosaicxec_execution_contracts)
 endif()
