@@ -21,6 +21,7 @@ add_library(mosaicxec_core
     src/XECRegionOptimizer.cpp
     src/XECExecutionPlanCache.cpp
     src/XECRegionResultCache.cpp
+    src/XECStaticStencil.cpp
     src/XECProfiler.cpp
     src/XECAdaptiveCostModel.cpp
     src/XECAdaptiveScheduler.cpp
@@ -190,4 +191,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_execution_plan_cache_contracts tests/execution_plan_cache_contracts.cpp)
     target_link_libraries(mosaicxec_execution_plan_cache_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_execution_plan_cache_contracts COMMAND mosaicxec_execution_plan_cache_contracts)
+
+    add_executable(mosaicxec_static_stencil_contracts tests/static_stencil_contracts.cpp)
+    target_link_libraries(mosaicxec_static_stencil_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_static_stencil_contracts COMMAND mosaicxec_static_stencil_contracts)
 endif()
