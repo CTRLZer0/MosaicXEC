@@ -30,8 +30,9 @@ int main(){
 
     uint32_t encoded=0;assert(encodeXECARM64GatewayBranch(0x4000,0x5000,false,encoded));auto indirect=decodeXECARM64IndirectBranch(0xd61f0200U);assert(indirect.supported()&&indirect.targetRegister==16);
 
-    // Persistent adaptive knowledge is keyed by XIR content/domain rather than
-    // runtime guest address, allowing ASLR or emulator remapping between runs.
+    // Persistent adaptive knowledge is keyed by stable source identity + XIR
+    // content/domain rather than runtime guest address, allowing ASLR or emulator
+    // remapping without collapsing unrelated blocks that happen to lower alike.
     const XECBlockKey oldMapping{0x500000,3};
     XECAdaptiveScheduler learned({.costModel={.explorationAfterExecutions=1,.minimumSamplesForWinner=1}});
     assert(learned.registerBlock(oldMapping,cpuProgram));
@@ -42,12 +43,14 @@ int main(){
 
     constexpr uint64_t domain=0x5845432d44425431ULL;
     constexpr uint64_t environment=0x4150504c452d4d31ULL;
-    const auto persistentIdentity=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain,2);
-    const auto persistentA=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,a,domain,2);
-    const auto persistentB=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,b,domain,2);
+    const auto persistentIdentity=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain,2,0x5000);
+    const auto persistentA=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,a,domain,2,0x2000);
+    const auto persistentB=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,b,domain,2,0x2010);
     assert(persistentIdentity.valid()&&persistentA.valid()&&persistentB.valid());
-    assert(persistentIdentity==makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain,2));
-    assert(!(persistentIdentity==makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain+1,2)));
+    assert(persistentIdentity==makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain,2,0x5000));
+    assert(!(persistentIdentity==makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain+1,2,0x5000)));
+    const auto identicalXIRDifferentSource=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,a,domain,2,0x3000);
+    assert(!(persistentA==identicalXIRDifferentSource));
 
     XECPersistentState knowledge;
     assert(knowledge.capture(persistentIdentity,xecWorkloadKey(oldMapping),learned,environment,diagnostic));
@@ -78,9 +81,9 @@ int main(){
     assert(warmDecision->variant==XECBackendVariant::MetalHot);
     assert(warmDecision->reason==XECAdaptiveDecisionReason::MeasuredWinner);
 
-    // Trace topology is also content-addressed. The same A -> B transition can
-    // seed a new process even when both blocks receive unrelated addresses and
-    // generations.
+    // Trace topology is also stable-source addressed. The same A -> B transition
+    // can seed a new process even when both blocks receive unrelated addresses
+    // and generations.
     const XECBlockKey remappedA{0x710000,7};
     const XECBlockKey remappedB{0x930000,11};
     const std::array newBindings={XECPersistentBlockBinding{persistentA,remappedA},XECPersistentBlockBinding{persistentB,remappedB}};
