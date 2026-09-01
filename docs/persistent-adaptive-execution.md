@@ -9,7 +9,7 @@ The feature is deliberately **guest-ISA neutral** and **storage neutral**.
 ```text
 frontend / DBT / emulator
         |
-        | lowers work + supplies domain identity
+        | lowers work + supplies stable identity domain
         v
        XIR
         |
@@ -49,13 +49,40 @@ MosaicXEC must not depend on MosaicX86-64. An x86 frontend can consume XEC, but 
 
 It is correct for invalidation and runtime lookup but intentionally unsuitable for persistence because ASLR, remapping and new emulator address spaces can change both fields.
 
-`XECPersistentWorkloadIdentity` therefore uses:
+`XECPersistentWorkloadIdentity` therefore separates stable semantic/source identity from the runtime mapping:
 
 ```text
-{ workloadKind, XIR content hash, frontend domain hash, semantic version }
+{
+    workloadKind,
+    XIR content hash,
+    stable source identity hash,
+    frontend domain hash,
+    semantic version
+}
 ```
 
-The frontend domain hash is caller-owned. Examples include a translator profile, guest ABI domain, bridge ABI revision or emulator-core semantic domain. The semantic version is an explicit invalidation epoch for changes where identical XIR bytes no longer imply equivalent guest-visible behavior.
+### Why content hash alone is not enough
+
+Two unrelated guest blocks can lower to exactly the same XIR. Small returns, stubs, constant materialization blocks and duplicated compiler output are common examples. Treating those blocks as the same persistent workload would mix their hotness, outgoing edges and backend measurements.
+
+`sourceIdentityHash` prevents that aliasing while remaining independent from ASLR. It is caller-owned because only the frontend knows what constitutes a stable guest source location.
+
+Recommended examples:
+
+```text
+MosaicX86-64 / DBT:
+    sourceIdentityHash = hash(module content identity, guest RVA)
+
+ROM/image emulator:
+    sourceIdentityHash = hash(image identity, stable guest block key)
+
+content-addressed synthetic workload:
+    sourceIdentityHash = 0
+```
+
+A raw runtime virtual address should not be used as the stable source identity when that address can move between executions.
+
+The frontend domain hash is also caller-owned. Examples include a translation profile, guest ABI domain, bridge ABI revision or emulator-core semantic domain. The semantic version is an explicit invalidation epoch for changes where the same source identity and XIR no longer imply equivalent guest-visible behavior.
 
 This separation allows the following two runtime blocks to recover the same learned evidence:
 
@@ -63,8 +90,14 @@ This separation allows the following two runtime blocks to recover the same lear
 run N:     guest 0x0000000100200000 generation 3
 run N+1:   guest 0x00000007f0010000 generation 19
 
+module identity + RVA unchanged
+XIR content unchanged
+semantic domain unchanged
+
                  same persistent identity
 ```
+
+while two distinct blocks that happen to lower to identical XIR remain separate through different `sourceIdentityHash` values.
 
 ## Persist evidence, never policy
 
@@ -86,7 +119,9 @@ On restore, `XECAdaptiveScheduler` receives the evidence and runs the current co
 
 Historical data should remove unnecessary warm-up, not make the scheduler immutable. Restore therefore caps the effective number of historical cost samples. The measured estimate is retained while its confidence is bounded, allowing new samples to move the EWMA quickly.
 
-Historical execution counts are also bounded before being merged into the live profiler. A workload can remain recognizably hot without millions of old executions dominating current behavior.
+Historical execution counts are also bounded before being merged into the live profiler. Related counters are scaled proportionally when the execution count is capped so restored evidence remains internally consistent.
+
+A workload can therefore remain recognizably hot without millions of old executions dominating current behavior.
 
 ## Execution environments
 
@@ -113,7 +148,7 @@ The environment hash should describe performance-relevant state such as host arc
 
 ## Persistent trace topology
 
-`XECTraceProfiler` records transitions with runtime `XECBlockKey` values. `XECPersistentState` converts those edges into content-to-content transitions through `XECPersistentBlockBinding`.
+`XECTraceProfiler` records transitions with runtime `XECBlockKey` values. `XECPersistentState` converts those edges into stable-identity-to-stable-identity transitions through `XECPersistentBlockBinding`.
 
 Example:
 
@@ -133,29 +168,43 @@ run N+1
 
 The restored edge is inserted into the ordinary trace profiler. Existing trace selection and materialization therefore benefit without a second trace planner or a persistence-specific execution path.
 
+Transition snapshots are cumulative. The intended lifecycle restores persistent edges into the live profiler before execution, lets new executions increase those counters, then captures the resulting cumulative snapshot at a checkpoint. Repeated checkpoints in the same session therefore do not double-count historical edges.
+
 This is especially important for emulator and DBT workloads because guest mappings can be recreated often while control-flow behavior remains highly repetitive.
 
 ## Suggested emulator / DBT lifecycle
 
 ```text
 1. frontend decodes/translates guest work to canonical XIR
-2. derive persistent identity from XIR + frontend semantic domain
-3. register current runtime workload with XEC
-4. restore matching scheduler evidence
-5. bind current blocks and restore trace edges
-6. execute normally; current measurements refine restored evidence
-7. at a safe checkpoint, capture scheduler evidence and trace topology
-8. serialize the knowledge blob
-9. host atomically publishes it using its own cache policy
+2. derive stable source identity from image/module identity + guest-stable offset/key
+3. derive frontend domain + semantic version
+4. register the current runtime workload with XEC
+5. restore matching scheduler evidence
+6. bind current blocks and restore trace edges
+7. execute normally; current measurements refine restored evidence
+8. at a safe checkpoint, capture scheduler evidence and trace topology
+9. serialize the knowledge blob
+10. host atomically publishes it using its own cache policy
 ```
 
 A DBT frontend is not required to generate host executable code at runtime. It can use the same lifecycle with pretranslated/AOT artifacts and let XEC provide adaptive scheduling and execution knowledge.
 
 ## Mosaic and MosaicX86-64 integration
 
-For MosaicX86-64, the translated artifact remains owned by the x86 AOT pipeline. XEC persistence should reference the canonical XIR/workload semantics exposed to XEC, not duplicate `TranslatedBlock`, Mach-O carrier or signing data.
+For MosaicX86-64, the translated artifact remains owned by the x86 AOT pipeline. XEC persistence should reference canonical XIR/workload semantics exposed to XEC, not duplicate `TranslatedBlock`, Mach-O carrier or signing data.
 
-For Mosaic, the natural integration point is the existing architecture-neutral AOT preparation/cache lifecycle. Mosaic can publish an XEC knowledge blob adjacent to the prepared application artifacts and invalidate it when the frontend domain or semantic version changes.
+A suitable MosaicX86-64 identity can conceptually be derived as:
+
+```text
+sourceIdentityHash = hash(translated module content identity, guest RVA)
+domainHash         = hash(translation profile, guest ABI, bridge ABI epoch)
+semanticVersion    = XEC-facing translator semantics epoch
+contentHash        = XEC-owned canonical XIR hash
+```
+
+The exact hash composition remains a MosaicX86-64 concern. XEC only consumes the resulting opaque values.
+
+For Mosaic, the natural integration point is the existing architecture-neutral AOT preparation/cache lifecycle. Mosaic can publish an XEC knowledge blob adjacent to the prepared application artifacts and invalidate it when the frontend domain, semantic version or source identity inputs change.
 
 The important dependency direction remains:
 
