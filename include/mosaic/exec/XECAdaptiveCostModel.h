@@ -13,6 +13,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 #include <mosaic/exec/XECBackend.h>
 #include <mosaic/exec/XECWorkload.h>
@@ -74,6 +75,31 @@ struct XECCostEstimate {
     uint64_t compilationSamples = 0;
 };
 
+/// Stable factual timing sample suitable for persistence. This is evidence, not
+/// a cached scheduling decision: the current cost model still recomputes policy.
+struct XECCostEvidenceSample {
+    XECBackendVariant variant = XECBackendVariant::CPU;
+    XECSubmissionBackend submissionBackend = XECSubmissionBackend::CPU;
+    uint32_t contextBucket = 1;
+    uint64_t samples = 0;
+    double estimatedBatchNanoseconds = 0.0;
+    double estimatedSubmissionNanoseconds = 0.0;
+    double estimatedQueueNanoseconds = 0.0;
+    double estimatedGPUNanoseconds = 0.0;
+    uint64_t bestBatchNanoseconds = 0;
+};
+
+struct XECCompilationEvidenceSample {
+    XECBackendVariant variant = XECBackendVariant::MetalHot;
+    uint64_t samples = 0;
+    double estimatedNanoseconds = 0.0;
+};
+
+struct XECAdaptiveCostEvidence {
+    std::vector<XECCostEvidenceSample> executionSamples;
+    std::vector<XECCompilationEvidenceSample> compilationSamples;
+};
+
 struct XECAdaptiveDecision {
     XECBackendVariant variant = XECBackendVariant::CPU;
     XECSubmissionBackend submissionBackend = XECSubmissionBackend::CPU;
@@ -110,6 +136,15 @@ public:
         XECBackendVariant variant,
         XECSubmissionBackend submissionBackend,
         size_t contextCount) const;
+
+    [[nodiscard]] XECAdaptiveCostEvidence snapshotEvidence(
+        XECWorkloadKey workload) const;
+    /// Merge historical evidence. sampleCap limits restored confidence while
+    /// preserving the measured estimates so new samples can adapt quickly.
+    [[nodiscard]] bool restoreEvidence(
+        XECWorkloadKey workload,
+        const XECAdaptiveCostEvidence& evidence,
+        uint64_t sampleCap = 16);
 
     [[nodiscard]] XECAdaptiveDecision decide(
         XECWorkloadKey workload,
