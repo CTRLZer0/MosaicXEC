@@ -171,4 +171,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_execution_contracts tests/execution_contracts.cpp)
     target_link_libraries(mosaicxec_execution_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_execution_contracts COMMAND mosaicxec_execution_contracts)
+
+    add_executable(mosaicxec_cpu_region_contracts tests/cpu_region_contracts.cpp)
+    target_link_libraries(mosaicxec_cpu_region_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_cpu_region_contracts COMMAND mosaicxec_cpu_region_contracts)
 endif()
