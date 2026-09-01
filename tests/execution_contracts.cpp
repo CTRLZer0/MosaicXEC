@@ -24,7 +24,7 @@ int main(){
 
     XECAdaptiveScheduler scheduler({.costModel={.explorationAfterExecutions=1,.minimumSamplesForWinner=1}});assert(scheduler.registerBlock(block,cpuProgram));assert(scheduler.registerWorkload(traceKey,cpuProgram));XECAdaptiveExecutionSample cpuSample{.variant=XECBackendVariant::CPU,.submissionBackend=XECSubmissionBackend::CPU,.contextCount=1,.executedInstructions=4,.readyContexts=1,.timing={.endToEndNanoseconds=100}};assert(scheduler.recordExecution(block,cpuSample));assert(scheduler.recordExecution(traceKey,cpuSample));assert(scheduler.recordCompilation(traceKey,XECBackendVariant::MetalHot,25));assert(!scheduler.estimate(block,XECBackendVariant::MetalHot,XECSubmissionBackend::ClassicMetal,1).has_value());assert(!scheduler.estimate(traceKey,XECBackendVariant::MetalHot,XECSubmissionBackend::ClassicMetal,1).has_value());assert(scheduler.telemetry(block)->executionCount==1);assert(scheduler.telemetry(traceKey)->executionCount==1);
 
-    XECTranslationCache cache;const std::array a={op(XIROpcode::Nop)};const std::array b={op(XIROpcode::MoveImmediate,3,0,0,9)};assert(cache.insert({0x2000,1},a,diagnostic,{.fallthroughGuestAddress=0x2010}));assert(cache.insert({0x2010,1},b,diagnostic));XECTraceProfiler edges({.minimumEdgeSamples=2,.minimumConfidence=.75,.maximumTraceBlocks=4});assert(edges.recordTransition({0x2000,1},{0x2010,1},4));auto trace=selectAndMaterializeXECTrace(edges,{0x2000,1},cache);assert(trace.succeeded());assert(trace.plan.boundaries.size()==2);assert(trace.plan.program.size()==2);assert(trace.plan.fingerprint!=0);
+    XECTranslationCache cache;const std::array a={op(XIROpcode::Nop)};const std::array b={op(XIROpcode::MoveImmediate,3,0,0,9)};assert(cache.insert({0x2000,1},a,diagnostic,{.fallthroughGuestAddress=0x2010}));assert(cache.insert({0x2010,1},b,diagnostic));XECTraceProfiler edges({.minimumEdgeSamples=2,.minimumConfidence=.75,.maximumTraceBlocks=4});assert(edges.recordTransition({0x2000,1},{0x2010,1},4));auto trace=selectAndMaterializeXECTrace(edges,{0x2000,1},cache);assert(trace.succeeded());assert(trace.plan.boundaries.size()==2);assert(trace.plan.program.size()==2);assert(trace.plan.fingerprint!=0);assert(edges.snapshotEdges().size()==1);
 
     XECVirtualJITRegistry registry;XECVirtualJITMutation mutation;assert(registry.registerRegion(0x100000,4096,XECGuestProtection::Read|XECGuestProtection::Write,mutation,diagnostic));const auto firstGeneration=mutation.generation;assert(registry.protectRange(0x100000,4096,XECGuestProtection::Read|XECGuestProtection::Execute,mutation,diagnostic));assert(mutation.generation>firstGeneration);auto region=registry.lookup(0x100100);assert(region&&region->logicallyExecutable()&&!region->logicallyWritable());assert((MosaicXECJITHostProtection(MOSAIC_XEC_GUEST_PROT_EXEC)&MOSAIC_XEC_GUEST_PROT_EXEC)==0);
 
@@ -43,13 +43,18 @@ int main(){
     constexpr uint64_t domain=0x5845432d44425431ULL;
     constexpr uint64_t environment=0x4150504c452d4d31ULL;
     const auto persistentIdentity=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain,2);
-    assert(persistentIdentity.valid());
+    const auto persistentA=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,a,domain,2);
+    const auto persistentB=makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,b,domain,2);
+    assert(persistentIdentity.valid()&&persistentA.valid()&&persistentB.valid());
     assert(persistentIdentity==makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain,2));
     assert(!(persistentIdentity==makeXECPersistentWorkloadIdentity(XECWorkloadKind::Block,cpuProgram,domain+1,2)));
 
     XECPersistentState knowledge;
     assert(knowledge.capture(persistentIdentity,xecWorkloadKey(oldMapping),learned,environment,diagnostic));
+    const std::array oldBindings={XECPersistentBlockBinding{persistentA,{0x2000,1}},XECPersistentBlockBinding{persistentB,{0x2010,1}}};
+    assert(knowledge.captureTransitions(oldBindings,edges,diagnostic));
     assert(knowledge.snapshot().recordCount==1);
+    assert(knowledge.snapshot().transitionCount==1);
     std::vector<std::byte> blob;
     assert(knowledge.serialize(blob,diagnostic));
     assert(!blob.empty());
@@ -73,6 +78,19 @@ int main(){
     assert(warmDecision->variant==XECBackendVariant::MetalHot);
     assert(warmDecision->reason==XECAdaptiveDecisionReason::MeasuredWinner);
 
+    // Trace topology is also content-addressed. The same A -> B transition can
+    // seed a new process even when both blocks receive unrelated addresses and
+    // generations.
+    const XECBlockKey remappedA{0x710000,7};
+    const XECBlockKey remappedB{0x930000,11};
+    const std::array newBindings={XECPersistentBlockBinding{persistentA,remappedA},XECPersistentBlockBinding{persistentB,remappedB}};
+    XECTraceProfiler warmEdges({.minimumEdgeSamples=2,.minimumConfidence=.75,.maximumTraceBlocks=4});
+    assert(decoded.restoreTransitions(newBindings,warmEdges,diagnostic)==1);
+    const auto successor=warmEdges.dominantSuccessor(remappedA);
+    assert(successor.has_value());
+    assert(successor->key.to==remappedB);
+    assert(successor->executions==4);
+
     // Behavioral hotness may survive an environment change, but measured costs
     // are not reused unless the embedding host explicitly opts in.
     XECAdaptiveScheduler moved({.costModel={.explorationAfterExecutions=1,.minimumSamplesForWinner=1}});
@@ -83,7 +101,7 @@ int main(){
     assert(!moved.estimate(newMapping,XECBackendVariant::MetalHot,XECSubmissionBackend::ClassicMetal,1).has_value());
 
     // Corruption must fail closed rather than seeding the scheduler with bad
-    // timing or hotness data.
+    // timing, hotness or trace data.
     auto corrupted=blob;corrupted[corrupted.size()/2]^=std::byte{0x01};
     XECPersistentState rejected;
     assert(!XECPersistentState::deserialize(corrupted,rejected,diagnostic));
