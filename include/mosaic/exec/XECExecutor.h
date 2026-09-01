@@ -8,6 +8,7 @@
  * bounded superinstructions and predecoded straight-line regions. No runtime
  * CPU machine code is generated.
  * Changelog:
+ * - 2026-09-01: add liveness-driven XIR elision/folding metrics.
  * - 2026-09-01: add predecoded pure regions and constant-region collapse.
  * - 2026-09-01: generalize CPU superinstructions into bounded ALU/memory/branch families.
  * - 2026-08-31: initial CPU XEC compiler and executor.
@@ -71,6 +72,10 @@ struct XECCompiledProgram {
     uint32_t fusedRegionCount = 0;
     uint32_t constantRegionCount = 0;
     uint64_t fusedInstructionCount = 0;
+    /// Original pure XIR instructions proven unnecessary at runtime.
+    uint64_t elidedInstructionCount = 0;
+    /// Retained operations whose result was reduced to MoveImmediate.
+    uint64_t foldedInstructionCount = 0;
 
     [[nodiscard]] bool empty() const noexcept { return instructions.empty(); }
 };
