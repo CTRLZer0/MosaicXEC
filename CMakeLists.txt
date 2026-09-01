@@ -12,6 +12,7 @@ add_library(mosaicxec_core
     src/XIRLiveness.cpp
     src/XIRDataflow.cpp
     src/XIRMemoryFootprint.cpp
+    src/XECHostServices.cpp
 )
 add_library(mosaicxec::core ALIAS mosaicxec_core)
 
@@ -50,4 +51,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_core_contracts tests/core_contracts.cpp)
     target_link_libraries(mosaicxec_core_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_core_contracts COMMAND mosaicxec_core_contracts)
+
+    add_executable(mosaicxec_host_services_contracts tests/host_services_contracts.cpp)
+    target_link_libraries(mosaicxec_host_services_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_host_services_contracts COMMAND mosaicxec_host_services_contracts)
 endif()
