@@ -4,9 +4,11 @@
  * License: GNU Affero General Public License v3.0
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Module: validates and executes XIR with statically compiled CPU primitives
- * and bounded superinstructions. No runtime CPU machine code is generated.
+ * Module: validates and executes XIR with statically compiled CPU primitives,
+ * bounded superinstructions and predecoded straight-line regions. No runtime
+ * CPU machine code is generated.
  * Changelog:
+ * - 2026-09-01: add predecoded pure regions and constant-region collapse.
  * - 2026-09-01: generalize CPU superinstructions into bounded ALU/memory/branch families.
  * - 2026-08-31: initial CPU XEC compiler and executor.
  */
@@ -26,12 +28,49 @@ enum class XECDispatchKind : uint8_t {
     MovePairBinary,
     LoadBinaryStore,
     CompareBranch,
+    PureRegion,
+    ConstantRegion,
+};
+
+/// Compact predecoded operation used only inside validated pure regions. The
+/// 24-byte public XIR ABI remains unchanged; this is an execution-side format.
+struct XECFastOperation {
+    uint64_t immediate = 0;
+    uint8_t opcode = 0;
+    uint8_t destination = 0;
+    uint8_t source0 = 0;
+    uint8_t source1 = 0;
+};
+static_assert(sizeof(XECFastOperation) == 16);
+
+struct XECRegisterPatch {
+    uint64_t value = 0;
+    uint8_t index = 0;
+};
+static_assert(sizeof(XECRegisterPatch) == 16);
+
+struct XECCompiledRegion {
+    uint32_t startPC = 0;
+    uint32_t instructionCount = 0;
+    uint32_t operationOffset = 0;
+    uint32_t operationCount = 0;
+    uint32_t patchOffset = 0;
+    uint32_t patchCount = 0;
+    bool constant = false;
 };
 
 struct XECCompiledProgram {
     std::vector<XIRInstruction> instructions;
     std::vector<XECDispatchKind> dispatchByPC;
+    /// Zero means no fused region starts at that PC; otherwise index + 1.
+    std::vector<uint32_t> regionByPC;
+    std::vector<XECCompiledRegion> regions;
+    std::vector<XECFastOperation> fastOperations;
+    std::vector<XECRegisterPatch> constantPatches;
     uint32_t superinstructionCount = 0;
+    uint32_t fusedRegionCount = 0;
+    uint32_t constantRegionCount = 0;
+    uint64_t fusedInstructionCount = 0;
 
     [[nodiscard]] bool empty() const noexcept { return instructions.empty(); }
 };
