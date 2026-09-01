@@ -8,6 +8,7 @@
  * bounded superinstructions and predecoded straight-line regions. No runtime
  * CPU machine code is generated.
  * Changelog:
+ * - 2026-09-01: expose optimized region live sets for guarded result caching.
  * - 2026-09-01: add liveness-driven XIR elision/folding metrics.
  * - 2026-09-01: add predecoded pure regions and constant-region collapse.
  * - 2026-09-01: generalize CPU superinstructions into bounded ALU/memory/branch families.
@@ -23,6 +24,8 @@
 #include <mosaic/exec/XIR.h>
 
 namespace mosaic::exec {
+
+class XECRegionResultCache;
 
 enum class XECDispatchKind : uint8_t {
     Scalar = 0,
@@ -57,7 +60,15 @@ struct XECCompiledRegion {
     uint32_t operationCount = 0;
     uint32_t patchOffset = 0;
     uint32_t patchCount = 0;
+    /// Exact register state required to reproduce this optimized pure region.
+    /// Populated by the region optimizer; zero before optimization.
+    uint32_t liveInRegisterMask = 0;
+    /// Architecturally observable register state at the region boundary.
+    uint32_t liveOutRegisterMask = 0xffffffffU;
     bool constant = false;
+    /// Result memoization is enabled only after liveness has proven the region's
+    /// live-in/live-out contract. Constant regions already have a stronger path.
+    bool resultCacheEligible = false;
 };
 
 struct XECCompiledProgram {
@@ -92,7 +103,8 @@ public:
     [[nodiscard]] XECExecutionResult execute(const XECCompiledProgram& program,
                                              std::span<std::byte> memory,
                                              XECMachineState& state,
-                                             uint64_t instructionBudget) const;
+                                             uint64_t instructionBudget,
+                                             XECRegionResultCache* resultCache = nullptr) const;
 };
 
 }  // namespace mosaic::exec
