@@ -6,23 +6,40 @@
  */
 #include <mosaic/exec/XECHostServices.h>
 
-#include <mutex>
+#include <atomic>
 
 namespace mosaic::exec {
 namespace {
 
-std::mutex gHostServicesMutex;
+std::atomic_flag gHostServicesLock = ATOMIC_FLAG_INIT;
 XECHostServices gHostServices;
+
+class HostServicesGuard final {
+public:
+    HostServicesGuard() noexcept {
+        while (gHostServicesLock.test_and_set(std::memory_order_acquire)) {
+            // Configuration/snapshot access is intentionally tiny and occurs on
+            // control/session paths, never in the XIR instruction hot loop.
+        }
+    }
+
+    ~HostServicesGuard() {
+        gHostServicesLock.clear(std::memory_order_release);
+    }
+
+    HostServicesGuard(const HostServicesGuard&) = delete;
+    HostServicesGuard& operator=(const HostServicesGuard&) = delete;
+};
 
 }  // namespace
 
 void setXECHostServices(XECHostServices services) noexcept {
-    const std::scoped_lock lock(gHostServicesMutex);
+    const HostServicesGuard guard;
     gHostServices = services;
 }
 
 XECHostServices xecHostServices() noexcept {
-    const std::scoped_lock lock(gHostServicesMutex);
+    const HostServicesGuard guard;
     return gHostServices;
 }
 
