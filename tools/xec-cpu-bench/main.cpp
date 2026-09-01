@@ -204,16 +204,20 @@ int main(int argc, char** argv) {
         .maximumLiveInRegisters = 2,
         .maximumLiveOutRegisters = 2,
     });
-    const auto memoMissStencil = benchmark(warmups, samples, [&](size_t iteration, bool) {
-        XECMachineState state{};
-        // Unique live-in pairs force exact misses rather than relying on hash
-        // collisions or cache flushing to simulate a miss path.
-        state.registers[0] = 3 + iteration;
-        state.registers[1] = 5 + iteration * 17U;
-        const auto result = stencilExecutor.execute(
-            *compiled, stencilPlan, memory, state, program.size(), &missResults);
-        if (result.status != XECStatus::BudgetExhausted) std::abort();
-    });
+    const auto memoMissStencil = benchmark(warmups, samples,
+        [&](size_t iteration, bool measured) {
+            XECMachineState state{};
+            // Warmups and measured samples use disjoint input spaces. Therefore
+            // every measured call is an exact result-cache miss by construction,
+            // not merely a likely miss based on direct-map replacement.
+            const uint64_t phaseBase = measured ? 0x100000000ULL : 0ULL;
+            const uint64_t input = phaseBase + iteration;
+            state.registers[0] = 3 + input;
+            state.registers[1] = 5 + input * 17U;
+            const auto result = stencilExecutor.execute(
+                *compiled, stencilPlan, memory, state, program.size(), &missResults);
+            if (result.status != XECStatus::BudgetExhausted) std::abort();
+        });
 
     std::cout << "MosaicXEC CPU benchmark (dynamic dependent chain, "
               << program.size() << " XIR)\n";
