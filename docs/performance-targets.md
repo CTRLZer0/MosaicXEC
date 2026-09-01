@@ -49,6 +49,18 @@ The CPU fast path never allocates executable memory and never emits, rewrites or
 
 ## Active work in this PR
 
+The first implementation of the new direction is now present on `perf/xec-billion-xir`:
+
+- `XECVectorBackend`: portable vector capability without exposing host vector types in the ABI;
+- `XECWaveKernelPlan`: shared dataflow-derived control-plane plan;
+- `XECDispatchlessCPUExecutor`: one opcode selection per homogeneous dataflow group;
+- `XECSIMDCPUExecutor::execute`: intra-context 64x2 SIMD for independent same-op operations;
+- `XECSIMDCPUExecutor::executePair`: inter-context NEON x2 for homogeneous contexts, including serial dependency chains;
+- `mosaicxec-vector-bench`: separate serial/inter-context and parallel/intra-context measurements;
+- `mosaicxec_vector_kernel_contracts`: correctness/fallback contracts.
+
+These are experimental tiers. `replicated-8` remains the performance fallback until physical-device measurements prove a new path wins.
+
 ### Shared wave kernel plan
 
 `XECWaveKernelPlan` is the common control-plane representation for dispatchless and SIMD execution. It reconstructs the optimized fast-operation view and delegates dependency proof to the existing `buildRegisterDataflowPlan()` implementation.
@@ -89,7 +101,7 @@ Supported first-pass semantics:
 - `BitAnd` / `BitOr` / `BitXor`;
 - per-lane `ShiftLeft` / `ShiftRight` with XIR's `& 63` shift semantics.
 
-The implementation uses public compiler intrinsics from `<arm_neon.h>` and ordinary signed AArch64 code. Arm ACLE defines Advanced SIMD intrinsics for C/C++ and exposes them when `__ARM_NEON` is present. No JIT entitlement or executable-memory transition is involved.
+The implementation uses public compiler intrinsics from `<arm_neon.h>` and ordinary signed AArch64 code. No JIT entitlement or executable-memory transition is involved.
 
 A serial dependency chain has width one and therefore should **not** be presented as an intra-context SIMD opportunity.
 
