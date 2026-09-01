@@ -30,6 +30,11 @@ inline constexpr uint32_t kXECPersistentStateFormatVersion = 1;
 struct XECPersistentWorkloadIdentity {
     XECWorkloadKind kind = XECWorkloadKind::Block;
     uint64_t contentHash = 0;
+    /// Stable caller-owned source identity used to distinguish separate blocks
+    /// that lower to identical XIR. Typical DBT values are module-content hash
+    /// mixed with guest RVA; emulators may use a stable ROM/image + block key.
+    /// Zero explicitly opts into content-only identity within the domain.
+    uint64_t sourceIdentityHash = 0;
     /// Frontend/embedding domain supplied by the caller (translator profile,
     /// bridge ABI domain, emulator core revision, etc.). Zero means generic XIR.
     uint64_t domainHash = 0;
@@ -51,7 +56,8 @@ struct XECPersistentWorkloadIdentityHash {
     XECWorkloadKind kind,
     std::span<const XIRInstruction> program,
     uint64_t domainHash = 0,
-    uint32_t semanticVersion = 1) noexcept;
+    uint32_t semanticVersion = 1,
+    uint64_t sourceIdentityHash = 0) noexcept;
 
 /// Binds one stable block identity to the current process/emulator mapping.
 struct XECPersistentBlockBinding {
