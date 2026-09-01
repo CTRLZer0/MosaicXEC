@@ -69,10 +69,13 @@ constexpr std::array<XECSubmissionBackend, 2> kSubmissions = {
                                    double historical, uint64_t historicalSamples) noexcept {
     if (historicalSamples == 0) return current;
     if (currentSamples == 0) return historical;
-    const long double lhs = static_cast<long double>(current) * currentSamples;
-    const long double rhs = static_cast<long double>(historical) * historicalSamples;
-    return static_cast<double>((lhs + rhs) /
-                               static_cast<long double>(currentSamples + historicalSamples));
+    const long double lhs = static_cast<long double>(current) *
+                            static_cast<long double>(currentSamples);
+    const long double rhs = static_cast<long double>(historical) *
+                            static_cast<long double>(historicalSamples);
+    const long double denominator = static_cast<long double>(currentSamples) +
+                                    static_cast<long double>(historicalSamples);
+    return static_cast<double>((lhs + rhs) / denominator);
 }
 
 [[nodiscard]] XECMetalBackendAvailability availabilityFor(
@@ -272,6 +275,19 @@ XECAdaptiveCostEvidence XECAdaptiveCostModel::snapshotEvidence(
             .estimatedNanoseconds = stats.ewmaNanoseconds,
         });
     }
+    std::sort(result.executionSamples.begin(), result.executionSamples.end(),
+              [](const auto& lhs, const auto& rhs) {
+                  if (lhs.variant != rhs.variant)
+                      return static_cast<uint8_t>(lhs.variant) < static_cast<uint8_t>(rhs.variant);
+                  if (lhs.submissionBackend != rhs.submissionBackend)
+                      return static_cast<uint8_t>(lhs.submissionBackend) <
+                             static_cast<uint8_t>(rhs.submissionBackend);
+                  return lhs.contextBucket < rhs.contextBucket;
+              });
+    std::sort(result.compilationSamples.begin(), result.compilationSamples.end(),
+              [](const auto& lhs, const auto& rhs) {
+                  return static_cast<uint8_t>(lhs.variant) < static_cast<uint8_t>(rhs.variant);
+              });
     return result;
 }
 
