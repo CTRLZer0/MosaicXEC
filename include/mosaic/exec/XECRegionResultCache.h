@@ -13,11 +13,20 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <mosaic/exec/XECExecutor.h>
 
 namespace mosaic::exec {
+
+/// Computes the exact register live-in set needed to reproduce each optimized
+/// pure region under the embedding's architectural live-out contract. This is a
+/// compile/control-plane operation and never runs in the execution hot path.
+[[nodiscard]] bool prepareXECRegionResultCaching(
+    XECCompiledProgram& program,
+    uint32_t boundaryLiveRegisterMask,
+    std::string& diagnostic);
 
 struct XECRegionResultCacheConfig {
     size_t capacity = 256;
