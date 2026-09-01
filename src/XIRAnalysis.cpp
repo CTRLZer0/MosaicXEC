@@ -1,0 +1,102 @@
+#include <mosaic/exec/XIRAnalysis.h>
+
+#include <algorithm>
+#include <vector>
+
+namespace mosaic::exec {
+namespace {
+constexpr uint64_t kFNVOffsetBasis = 1469598103934665603ULL;
+constexpr uint64_t kFNVPrime = 1099511628211ULL;
+[[nodiscard]] constexpr bool validRegister(uint32_t index) noexcept { return index < 32; }
+[[nodiscard]] constexpr uint32_t registerBit(uint32_t index) noexcept { return validRegister(index) ? (uint32_t{1} << index) : 0; }
+void hashWord(uint64_t& hash, uint64_t value) noexcept {
+    for (unsigned shift = 0; shift < 64; shift += 8) { hash ^= static_cast<uint8_t>((value >> shift) & 0xffU); hash *= kFNVPrime; }
+}
+[[nodiscard]] XIRValidationResult invalid(XIRValidationError error, size_t instructionIndex) noexcept { return {.error = error, .instructionIndex = instructionIndex}; }
+}  // namespace
+
+XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noexcept {
+    XIRInstructionAccess access;
+    const auto read = [&](uint32_t index) { if (!validRegister(index)) { access.validRegisters = false; return; } access.readRegisterMask |= registerBit(index); };
+    const auto write = [&](uint32_t index) { if (!validRegister(index)) { access.validRegisters = false; return; } access.writeRegisterMask |= registerBit(index); };
+    switch (static_cast<XIROpcode>(instruction.opcode)) {
+        case XIROpcode::Nop: access.dataflowEligible = true; break;
+        case XIROpcode::MoveImmediate: write(instruction.destination); access.dataflowEligible = true; break;
+        case XIROpcode::Move: read(instruction.source0); write(instruction.destination); access.dataflowEligible = true; break;
+        case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
+            read(instruction.source0); read(instruction.source1); write(instruction.destination); access.dataflowEligible = true; break;
+        case XIROpcode::Load64: read(instruction.source0); write(instruction.destination); break;
+        case XIROpcode::Store64: read(instruction.source0); read(instruction.source1); break;
+        case XIROpcode::CompareEqual: read(instruction.source0); read(instruction.source1); access.writesPredicate = true; access.dataflowEligible = true; break;
+        case XIROpcode::BranchIf: access.readsPredicate = true; break;
+        case XIROpcode::Halt: break;
+        default: access.validOpcode = false; access.validRegisters = false; access.dataflowEligible = false; break;
+    }
+    return access;
+}
+
+uint64_t hashXIRContent(std::span<const XIRInstruction> program) noexcept {
+    uint64_t hash = kFNVOffsetBasis; hashWord(hash, program.size());
+    for (const auto& instruction : program) { hashWord(hash, instruction.opcode); hashWord(hash, instruction.destination); hashWord(hash, instruction.source0); hashWord(hash, instruction.source1); hashWord(hash, instruction.immediate); }
+    return hash == 0 ? 1 : hash;
+}
+
+uint64_t deriveXIRArtifactHash(uint64_t contentHash, uint64_t domainTag) noexcept {
+    uint64_t hash = kFNVOffsetBasis;
+    hashWord(hash, domainTag);
+    hashWord(hash, contentHash);
+    return hash == 0 ? 1 : hash;
+}
+
+XIRValidationResult validateXIR(std::span<const XIRInstruction> program) noexcept {
+    if (program.empty()) return invalid(XIRValidationError::EmptyProgram, 0);
+    for (size_t index = 0; index < program.size(); ++index) {
+        const auto& instruction = program[index]; const auto access = xirInstructionAccess(instruction);
+        if (!access.validOpcode) return invalid(XIRValidationError::InvalidOpcode, index);
+        if (!access.validRegisters) return invalid(XIRValidationError::InvalidRegister, index);
+        if (static_cast<XIROpcode>(instruction.opcode) == XIROpcode::BranchIf && instruction.immediate >= program.size()) return invalid(XIRValidationError::InvalidBranchTarget, index);
+    }
+    return {};
+}
+
+XIREffect effectsForInstruction(const XIRInstruction& instruction) noexcept {
+    const auto access = xirInstructionAccess(instruction); if (!access.validOpcode) return XIREffect::MayTrap;
+    XIREffect effects = XIREffect::None;
+    if (access.readRegisterMask != 0) effects = effects | XIREffect::ReadsRegisters;
+    if (access.writeRegisterMask != 0) effects = effects | XIREffect::WritesRegisters;
+    if (access.readsPredicate || access.writesPredicate) effects = effects | XIREffect::Predicate;
+    switch (static_cast<XIROpcode>(instruction.opcode)) {
+        case XIROpcode::Nop: break;
+        case XIROpcode::MoveImmediate: case XIROpcode::Move: case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight: case XIROpcode::CompareEqual: effects = effects | XIREffect::MayTrap; break;
+        case XIROpcode::Load64: effects = effects | XIREffect::ReadsMemory | XIREffect::MayTrap; break;
+        case XIROpcode::Store64: effects = effects | XIREffect::WritesMemory | XIREffect::MayTrap; break;
+        case XIROpcode::BranchIf: effects = effects | XIREffect::ControlFlow | XIREffect::MayTrap; break;
+        case XIROpcode::Halt: effects = effects | XIREffect::Terminal | XIREffect::ControlFlow; break;
+    }
+    return effects;
+}
+
+XIRProgramProfile analyzeXIR(std::span<const XIRInstruction> program) {
+    XIRProgramProfile profile; profile.instructionCount = program.size(); if (program.empty()) return profile;
+    std::vector<bool> branchTargets(program.size(), false); size_t straightLineRun = 0;
+    for (const auto& instruction : program) {
+        const XIREffect effects = effectsForInstruction(instruction); profile.aggregateEffects = profile.aggregateEffects | effects;
+        switch (static_cast<XIROpcode>(instruction.opcode)) {
+            case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight: ++profile.arithmeticOps; break;
+            case XIROpcode::Load64: ++profile.memoryReadOps; break;
+            case XIROpcode::Store64: ++profile.memoryWriteOps; break;
+            case XIROpcode::CompareEqual: ++profile.predicateOps; break;
+            case XIROpcode::BranchIf: ++profile.branchOps; if (instruction.immediate < program.size()) branchTargets[static_cast<size_t>(instruction.immediate)] = true; break;
+            case XIROpcode::Halt: ++profile.terminalOps; break;
+            case XIROpcode::Nop: case XIROpcode::MoveImmediate: case XIROpcode::Move: break;
+            default: ++profile.invalidOpcodes; break;
+        }
+        ++straightLineRun;
+        if (hasEffect(effects, XIREffect::ControlFlow)) { profile.maximumStraightLineRun = std::max(profile.maximumStraightLineRun, straightLineRun); straightLineRun = 0; }
+    }
+    profile.maximumStraightLineRun = std::max(profile.maximumStraightLineRun, straightLineRun);
+    profile.branchTargetCount = static_cast<size_t>(std::count(branchTargets.begin(), branchTargets.end(), true));
+    return profile;
+}
+
+}  // namespace mosaic::exec
