@@ -10,6 +10,7 @@
 #include <exception>
 #include <mutex>
 
+#include <mosaic/exec/XECRegionResultCache.h>
 #include <mosaic/exec/XIRAnalysis.h>
 
 namespace mosaic::exec {
@@ -85,6 +86,9 @@ bool XECExecutionPlanCache::getOrCompile(
     if (!XECCompiler::compile(source, candidate, diagnostic))
         return false;
     if (!optimizeXECCompiledRegions(candidate, optimizationStats, diagnostic, options))
+        return false;
+    if (!prepareXECRegionResultCaching(
+            candidate, options.boundaryLiveRegisterMask, diagnostic))
         return false;
 
     std::shared_ptr<const XECCompiledProgram> immutable;
