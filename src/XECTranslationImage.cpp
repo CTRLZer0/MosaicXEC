@@ -195,7 +195,8 @@ bool XECTranslationImage::capture(
                 }
             }
 
-            if (pendingInstructions > limits_.maxInstructions - entry.instructions.size()) {
+            if (entry.instructions.size() > limits_.maxInstructions ||
+                pendingInstructions > limits_.maxInstructions - entry.instructions.size()) {
                 diagnostic = "translation image instruction capacity reached";
                 return false;
             }
@@ -213,12 +214,18 @@ bool XECTranslationImage::capture(
             else
                 replacedInstructions += existing->second.instructions.size();
         }
-        if (newEntries > limits_.maxBlocks - entries_.size()) {
+        if (entries_.size() > limits_.maxBlocks ||
+            newEntries > limits_.maxBlocks - entries_.size()) {
             diagnostic = "translation image block capacity reached";
             return false;
         }
+        if (replacedInstructions > instructionCount_) {
+            diagnostic = "translation image accounting is inconsistent";
+            return false;
+        }
         const size_t retainedInstructions = instructionCount_ - replacedInstructions;
-        if (pendingInstructions > limits_.maxInstructions - retainedInstructions) {
+        if (retainedInstructions > limits_.maxInstructions ||
+            pendingInstructions > limits_.maxInstructions - retainedInstructions) {
             diagnostic = "translation image instruction capacity reached";
             return false;
         }
@@ -265,7 +272,8 @@ size_t XECTranslationImage::restore(
                 return 0;
             }
             ++selectedBlocks;
-            if (selectedInstructions > cache.limits().maxInstructions -
+            if (entry.instructions.size() > cache.limits().maxInstructions ||
+                selectedInstructions > cache.limits().maxInstructions -
                                        entry.instructions.size()) {
                 diagnostic = "runtime translation cache cannot hold restored image";
                 return 0;
