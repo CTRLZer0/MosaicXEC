@@ -8,7 +8,6 @@
 
 #include <atomic>
 #include <bit>
-#include <limits>
 #include <vector>
 
 #include <mosaic/exec/XIRLiveness.h>
@@ -35,18 +34,6 @@ std::atomic<uint64_t> gNextExecutionPlanIdentity{1};
     value ^= value >> 31U;
     hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
     return hash;
-}
-
-template <typename EntryT>
-[[nodiscard]] bool exactInputsMatch(const EntryT& entry,
-                                    uint32_t mask,
-                                    const XECMachineState& state) noexcept {
-    while (mask != 0) {
-        const uint32_t index = std::countr_zero(mask);
-        if (entry.input[index] != state.registers[index]) return false;
-        mask &= mask - 1U;
-    }
-    return true;
 }
 
 [[nodiscard]] XIRInstruction expandFastOperation(
@@ -134,6 +121,10 @@ XECRegionResultCache::XECRegionResultCache(XECRegionResultCacheConfig config)
     if (config_.minimumRegionInstructions == 0) config_.minimumRegionInstructions = 1;
     if (config_.maximumLiveInRegisters == 0) config_.maximumLiveInRegisters = 1;
     if (config_.maximumLiveOutRegisters == 0) config_.maximumLiveOutRegisters = 1;
+    if (config_.maximumLiveInRegisters > kXECRegionResultCacheMaximumRegisters)
+        config_.maximumLiveInRegisters = kXECRegionResultCacheMaximumRegisters;
+    if (config_.maximumLiveOutRegisters > kXECRegionResultCacheMaximumRegisters)
+        config_.maximumLiveOutRegisters = kXECRegionResultCacheMaximumRegisters;
     entries_.resize(config_.capacity);
 }
 
@@ -147,20 +138,28 @@ bool XECRegionResultCache::eligible(const XECCompiledRegion& region) const noexc
            liveOut <= config_.maximumLiveOutRegisters;
 }
 
-uint64_t XECRegionResultCache::fingerprint(uint64_t planIdentity,
-                                          uint32_t regionToken,
-                                          uint32_t liveInMask,
-                                          const XECMachineState& state) const noexcept {
+XECRegionResultCache::InputProbe XECRegionResultCache::makeInputProbe(
+    uint64_t planIdentity,
+    uint32_t regionToken,
+    uint32_t liveInMask,
+    const XECMachineState& state) const noexcept {
+    InputProbe probe;
     uint64_t hash = mixWord(0x584543524553554cULL, planIdentity);
     hash = mixWord(hash, regionToken);
     hash = mixWord(hash, liveInMask);
+
     uint32_t mask = liveInMask;
-    while (mask != 0) {
+    while (mask != 0 && probe.count < kXECRegionResultCacheMaximumRegisters) {
         const uint32_t index = std::countr_zero(mask);
-        hash = mixWord(hash, state.registers[index]);
+        const uint64_t value = state.registers[index];
+        probe.indices[probe.count] = static_cast<uint8_t>(index);
+        probe.values[probe.count] = value;
+        ++probe.count;
+        hash = mixWord(hash, value);
         mask &= mask - 1U;
     }
-    return hash == 0 ? 1 : hash;
+    probe.fingerprint = hash == 0 ? 1 : hash;
+    return probe;
 }
 
 size_t XECRegionResultCache::slotFor(uint64_t fingerprintValue) const noexcept {
@@ -172,25 +171,31 @@ bool XECRegionResultCache::tryApply(uint64_t planIdentity,
                                     const XECCompiledRegion& region,
                                     XECMachineState& state) noexcept {
     if (!eligible(region) || planIdentity == 0) return false;
-    const uint64_t inputFingerprint = fingerprint(
+
+    const InputProbe probe = makeInputProbe(
         planIdentity, regionToken, region.liveInRegisterMask, state);
-    Entry& entry = entries_[slotFor(inputFingerprint)];
+    Entry& entry = entries_[slotFor(probe.fingerprint)];
     if (!entry.valid || entry.planIdentity != planIdentity ||
         entry.regionToken != regionToken ||
-        entry.inputFingerprint != inputFingerprint ||
+        entry.inputFingerprint != probe.fingerprint ||
         entry.liveInMask != region.liveInRegisterMask ||
         entry.liveOutMask != region.liveOutRegisterMask ||
-        !exactInputsMatch(entry, region.liveInRegisterMask, state)) {
+        entry.inputCount != probe.count) {
         ++misses_;
         return false;
     }
 
-    uint32_t mask = region.liveOutRegisterMask;
-    while (mask != 0) {
-        const uint32_t index = std::countr_zero(mask);
-        state.registers[index] = entry.output[index];
-        mask &= mask - 1U;
+    for (uint8_t i = 0; i < probe.count; ++i) {
+        if (entry.inputIndices[i] != probe.indices[i] ||
+            entry.inputValues[i] != probe.values[i]) {
+            ++misses_;
+            return false;
+        }
     }
+
+    for (uint8_t i = 0; i < entry.outputCount; ++i)
+        state.registers[entry.outputIndices[i]] = entry.outputValues[i];
+
     ++hits_;
     return true;
 }
@@ -201,28 +206,31 @@ void XECRegionResultCache::record(uint64_t planIdentity,
                                   const XECMachineState& before,
                                   const XECMachineState& after) noexcept {
     if (!eligible(region) || planIdentity == 0) return;
-    const uint64_t inputFingerprint = fingerprint(
+
+    const InputProbe probe = makeInputProbe(
         planIdentity, regionToken, region.liveInRegisterMask, before);
-    Entry& entry = entries_[slotFor(inputFingerprint)];
+    Entry& entry = entries_[slotFor(probe.fingerprint)];
     const bool replacing = entry.valid;
 
     entry = {};
     entry.planIdentity = planIdentity;
-    entry.inputFingerprint = inputFingerprint;
+    entry.inputFingerprint = probe.fingerprint;
     entry.regionToken = regionToken;
     entry.liveInMask = region.liveInRegisterMask;
     entry.liveOutMask = region.liveOutRegisterMask;
-
-    uint32_t inputMask = region.liveInRegisterMask;
-    while (inputMask != 0) {
-        const uint32_t index = std::countr_zero(inputMask);
-        entry.input[index] = before.registers[index];
-        inputMask &= inputMask - 1U;
+    entry.inputCount = probe.count;
+    for (uint8_t i = 0; i < probe.count; ++i) {
+        entry.inputIndices[i] = probe.indices[i];
+        entry.inputValues[i] = probe.values[i];
     }
+
     uint32_t outputMask = region.liveOutRegisterMask;
-    while (outputMask != 0) {
+    while (outputMask != 0 &&
+           entry.outputCount < kXECRegionResultCacheMaximumRegisters) {
         const uint32_t index = std::countr_zero(outputMask);
-        entry.output[index] = after.registers[index];
+        entry.outputIndices[entry.outputCount] = static_cast<uint8_t>(index);
+        entry.outputValues[entry.outputCount] = after.registers[index];
+        ++entry.outputCount;
         outputMask &= outputMask - 1U;
     }
     entry.valid = true;
