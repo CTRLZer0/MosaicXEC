@@ -56,6 +56,7 @@ int main() {
     assert(planSnapshot.planCount == 1);
     assert(planSnapshot.hits == 1);
     assert(planSnapshot.misses == 1);
+    assert(planSnapshot.bypasses == 0);
 
     // The live-out contract is part of plan identity. A conservative all-register
     // plan must not alias the emulator-style temporary-eliding plan above.
@@ -145,6 +146,9 @@ int main() {
     const auto after = results.snapshot();
     assert(after.hits == before.hits && after.misses == before.misses);
 
+    // Cache limits must never become execution limits. Once the single retained
+    // slot is occupied, a second distinct XIR program is still fully compiled and
+    // returned; it simply bypasses retention and therefore misses again later.
     XECExecutionPlanCache bounded({
         .maxPlans = 1,
         .maxInstructions = program.size(),
@@ -154,12 +158,28 @@ int main() {
     assert(bounded.getOrCompile(
         program, boundedPlan, hit, diagnostic,
         {.boundaryLiveRegisterMask = kArchitecturalLiveOut}));
+    assert(!hit && diagnostic.empty());
+    const auto retainedPlan = boundedPlan;
+
     auto changedProgram = program;
     changedProgram[0].source0 = 9;
-    assert(!bounded.getOrCompile(
+    assert(bounded.getOrCompile(
         changedProgram, boundedPlan, hit, diagnostic,
         {.boundaryLiveRegisterMask = kArchitecturalLiveOut}));
-    assert(!diagnostic.empty());
+    assert(!hit && diagnostic.empty());
+    assert(boundedPlan && boundedPlan != retainedPlan);
+    auto boundedSnapshot = bounded.snapshot();
+    assert(boundedSnapshot.planCount == 1);
+    assert(boundedSnapshot.bypasses == 1);
+
+    std::shared_ptr<const XECCompiledProgram> changedAgain;
+    assert(bounded.getOrCompile(
+        changedProgram, changedAgain, hit, diagnostic,
+        {.boundaryLiveRegisterMask = kArchitecturalLiveOut}));
+    assert(!hit);
+    boundedSnapshot = bounded.snapshot();
+    assert(boundedSnapshot.planCount == 1);
+    assert(boundedSnapshot.bypasses == 2);
 
     return 0;
 }
