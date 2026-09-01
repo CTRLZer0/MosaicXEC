@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <mosaic/exec/XECAdaptiveScheduler.h>
+#include <mosaic/exec/XECTraceProfiler.h>
 #include <mosaic/exec/XIRAnalysis.h>
 
 namespace mosaic::exec {
@@ -52,8 +53,15 @@ struct XECPersistentWorkloadIdentityHash {
     uint64_t domainHash = 0,
     uint32_t semanticVersion = 1) noexcept;
 
+/// Binds one stable block identity to the current process/emulator mapping.
+struct XECPersistentBlockBinding {
+    XECPersistentWorkloadIdentity identity{};
+    XECBlockKey runtimeBlock{};
+};
+
 struct XECPersistentStateLimits {
     size_t maxRecords = 8192;
+    size_t maxTransitions = 32768;
     size_t maxExecutionSamplesPerRecord = 64;
     size_t maxCompilationSamplesPerRecord = 16;
     size_t maxBlobBytes = 64U * 1024U * 1024U;
@@ -65,13 +73,14 @@ struct XECPersistentRestorePolicy {
     uint64_t maxRestoredExecutions = 4096;
     /// Cost samples are deliberately confidence-bounded on restore.
     uint64_t maxRestoredCostSamples = 16;
-    /// Performance evidence is normally device/runtime specific. Behavioral
-    /// counters remain reusable when environments differ; measured costs do not.
+    /// Cost samples are performance evidence and normally device/runtime
+    /// specific. Behavioral counters and trace topology remain portable.
     bool allowCrossEnvironmentCosts = false;
 };
 
 struct XECPersistentStateSnapshot {
     size_t recordCount = 0;
+    size_t transitionCount = 0;
     size_t executionSampleCount = 0;
     size_t compilationSampleCount = 0;
 };
@@ -98,6 +107,20 @@ public:
         const XECPersistentRestorePolicy& policy,
         std::string& diagnostic) const;
 
+    /// Converts process-local edge telemetry into stable content-to-content
+    /// transitions. Edges without complete bindings are deliberately ignored.
+    [[nodiscard]] bool captureTransitions(
+        std::span<const XECPersistentBlockBinding> bindings,
+        const XECTraceProfiler& profiler,
+        std::string& diagnostic);
+
+    /// Replays stable transitions into a new runtime mapping. This is the trace
+    /// equivalent of scheduler warm-start and survives ASLR/generation changes.
+    [[nodiscard]] size_t restoreTransitions(
+        std::span<const XECPersistentBlockBinding> bindings,
+        XECTraceProfiler& profiler,
+        std::string& diagnostic) const;
+
     [[nodiscard]] bool erase(XECPersistentWorkloadIdentity identity);
     void clear();
 
@@ -117,10 +140,19 @@ private:
         uint64_t executionEnvironmentHash = 0;
         XECAdaptiveSchedulerEvidence evidence{};
     };
+    struct TransitionKey {
+        XECPersistentWorkloadIdentity from{};
+        XECPersistentWorkloadIdentity to{};
+        [[nodiscard]] bool operator==(const TransitionKey&) const noexcept = default;
+    };
+    struct TransitionKeyHash {
+        [[nodiscard]] size_t operator()(const TransitionKey& key) const noexcept;
+    };
 
     XECPersistentStateLimits limits_{};
     std::unordered_map<XECPersistentWorkloadIdentity, Record,
                        XECPersistentWorkloadIdentityHash> records_;
+    std::unordered_map<TransitionKey, uint64_t, TransitionKeyHash> transitions_;
 };
 
 }  // namespace mosaic::exec
