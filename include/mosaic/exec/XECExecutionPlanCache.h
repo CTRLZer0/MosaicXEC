@@ -35,6 +35,10 @@ struct XECExecutionPlanCacheSnapshot {
     size_t fastOperationCount = 0;
     uint64_t hits = 0;
     uint64_t misses = 0;
+    /// Plans returned successfully without insertion because cache capacity or
+    /// cache-metadata allocation prevented retention. Execution never depends on
+    /// the cache being able to store an otherwise valid plan.
+    uint64_t bypasses = 0;
 };
 
 /// Session-local cache for the expensive XIR -> validated/fused/optimized plan
@@ -73,6 +77,7 @@ private:
     size_t fastOperationCount_ = 0;
     std::atomic<uint64_t> hits_{0};
     std::atomic<uint64_t> misses_{0};
+    std::atomic<uint64_t> bypasses_{0};
 };
 
 }  // namespace mosaic::exec
