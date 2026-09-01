@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -33,10 +34,17 @@ struct XECPairedExecutionResult {
 struct XECPackedExecutionResult {
     XECVectorBackend backend = XECVectorBackend::Scalar;
     uint64_t vectorizedInstructionsPerContext = 0;
-    XECStatus status = XECStatus::BackendUnavailable;
+    std::array<XECStatus, 2> status = {
+        XECStatus::BackendUnavailable,
+        XECStatus::BackendUnavailable,
+    };
 
     [[nodiscard]] bool usedVectorBackend() const noexcept {
         return backend != XECVectorBackend::Scalar;
+    }
+
+    [[nodiscard]] bool lockstepStatus() const noexcept {
+        return status[0] == status[1];
     }
 };
 
