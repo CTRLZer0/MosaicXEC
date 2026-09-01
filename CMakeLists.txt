@@ -3,7 +3,6 @@ cmake_minimum_required(VERSION 3.24)
 project(MosaicXEC VERSION 0.1.0 LANGUAGES CXX)
 
 option(MOSAICXEC_BUILD_TESTS "Build MosaicXEC contract tests" ON)
-option(MOSAICXEC_BUILD_DBT "Build the reusable DBT frontend contracts" ON)
 option(MOSAICXEC_BUILD_METAL "Build Apple Metal execution tiers" ${APPLE})
 option(MOSAICXEC_BUILD_BENCHMARKS "Build MosaicXEC benchmark tools" OFF)
 option(MOSAICXEC_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
@@ -39,17 +38,6 @@ target_compile_features(mosaicxec_core PUBLIC cxx_std_20)
 target_include_directories(mosaicxec_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-
-if(MOSAICXEC_BUILD_DBT)
-    add_library(mosaicxec_dbt src/TranslationEngine.cpp)
-    add_library(mosaicxec::dbt ALIAS mosaicxec_dbt)
-    set_target_properties(mosaicxec_dbt PROPERTIES EXPORT_NAME dbt)
-    target_compile_features(mosaicxec_dbt PUBLIC cxx_std_20)
-    target_include_directories(mosaicxec_dbt PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>)
-    target_link_libraries(mosaicxec_dbt PUBLIC mosaicxec::core)
-endif()
 
 if(MOSAICXEC_BUILD_METAL)
     add_library(mosaicxec_metal
@@ -125,9 +113,6 @@ function(mosaicxec_warnings target)
     endif()
 endfunction()
 mosaicxec_warnings(mosaicxec_core)
-if(TARGET mosaicxec_dbt)
-    mosaicxec_warnings(mosaicxec_dbt)
-endif()
 if(TARGET mosaicxec_metal)
     mosaicxec_warnings(mosaicxec_metal)
 endif()
@@ -143,9 +128,6 @@ write_basic_package_version_file(
     VERSION "${PROJECT_VERSION}" COMPATIBILITY SameMajorVersion)
 
 set(_mosaicxec_install_targets mosaicxec_core)
-if(TARGET mosaicxec_dbt)
-    list(APPEND _mosaicxec_install_targets mosaicxec_dbt)
-endif()
 if(TARGET mosaicxec_metal)
     list(APPEND _mosaicxec_install_targets mosaicxec_metal)
 endif()
@@ -186,11 +168,5 @@ if(MOSAICXEC_BUILD_TESTS)
 
     add_executable(mosaicxec_execution_contracts tests/execution_contracts.cpp)
     target_link_libraries(mosaicxec_execution_contracts PRIVATE mosaicxec::core)
-    if(TARGET mosaicxec_dbt)
-        target_link_libraries(mosaicxec_execution_contracts PRIVATE mosaicxec::dbt)
-        target_compile_definitions(mosaicxec_execution_contracts PRIVATE MOSAICXEC_HAS_DBT=1)
-    else()
-        target_compile_definitions(mosaicxec_execution_contracts PRIVATE MOSAICXEC_HAS_DBT=0)
-    endif()
     add_test(NAME mosaicxec_execution_contracts COMMAND mosaicxec_execution_contracts)
 endif()

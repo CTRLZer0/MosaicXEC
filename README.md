@@ -2,33 +2,51 @@
 
 MosaicXEC is a standalone heterogeneous execution infrastructure extracted from Mosaic's experimental XEC work.
 
-The engine accepts validated XIR from reusable frontend/DBT contracts and provides portable CPU execution, translation caching, trace formation, adaptive scheduling telemetry, bounded hot-block admission, in-flight ownership and guest-memory hazard tracking. On Apple platforms an optional Metal backend can consume the same execution state through externally supplied host services.
+The engine accepts validated XIR from external frontends and provides portable CPU execution, translation caching, trace formation, adaptive scheduling telemetry, bounded hot-block admission, in-flight ownership and guest-memory hazard tracking. On Apple platforms an optional Metal backend consumes the same execution state through externally supplied host services.
+
+## Repository boundary
+
+The current Mosaic execution stack is intentionally split by responsibility:
+
+```text
+Mosaic
+  product/runtime orchestration, loader, process, signing, graphics ownership
+       |\
+       | \
+       |  +--> MosaicX86-64
+       |       x86-64 decoding, translation, AOT artifacts and translated runtime
+       |
+       +-----> MosaicXEC
+               generic execution/optimization infrastructure
+```
+
+**MosaicX86-64 generates/translates work, MosaicXEC executes/optimizes generic XIR workloads, and Mosaic orchestrates host/product resources.**
+
+MosaicXEC does not own an x86 decoder or a DBT product. `CTRLZer0/MosaicX86-64` is the owner of the x86-64 TranslationEngine, AOT compiler and translated runtime. Other emulators, VMs or compatibility layers can provide their own frontends without depending on MosaicX86-64.
 
 ## Embedding model
 
-MosaicXEC is designed to be imported by compatibility layers, emulators, virtual CPUs, language runtimes and other applications. The host owns product lifecycle and platform resources; MosaicXEC owns execution semantics and backend policy.
-
 ```text
-host / emulator / runtime
-        |
-  host services + DBT/frontend
-        |
-      XIR
-        |
- translation cache + traces
-        |
- profiler + adaptive scheduler
-       / \
-   CPU XEC  accelerator tiers
+frontend / emulator / virtual CPU / translator
+                    |
+                   XIR
+                    |
+              MosaicXEC core
+     cache / traces / profiler / scheduler
+               /              \
+          CPU XEC        accelerator tiers
+                    |
+              host services
 ```
 
-Mosaic consumes the project as external infrastructure while retaining its existing deep runtime adapters. In particular, Mosaic remains the owner of its process-wide Metal device and injects that device into MosaicXEC rather than allowing the backend to create a second one.
+The embedding application owns product lifecycle and platform resources. MosaicXEC owns execution semantics and backend policy. Mosaic remains the owner of its process-wide Metal device and injects that device through `XECHostServices` rather than allowing XEC to create a second graphics ownership domain.
 
 ## Targets
 
-- `mosaicxec::core` — XIR, CPU execution, cache/traces, scheduler, hazards, Virtual JIT metadata/gateway contracts.
-- `mosaicxec::dbt` — optional reusable guest decoder-to-XIR frontend contract.
-- `mosaicxec::metal` — optional Apple Metal execution backend (under extraction).
+- `mosaicxec::core` — XIR, CPU execution, translation cache, traces, profiler/scheduler, hazards and Virtual JIT/gateway contracts.
+- `mosaicxec::metal` — optional Apple Metal Hot/Dataflow/Stitched execution backend.
+
+Guest-ISA translation targets deliberately live outside MosaicXEC. In the Mosaic ecosystem the x86-64 implementation is `CTRLZer0/MosaicX86-64`.
 
 MosaicXEC uses public platform mechanisms only. Virtual JIT regions are logical guest execution metadata backed by host non-executable data; the project does not require unrestricted RWX CPU memory, private APIs or jailbreak primitives.
 

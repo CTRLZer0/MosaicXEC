@@ -30,3 +30,16 @@ jobs:
         run: cmake --build consumer --parallel
       - name: Run external consumer
         run: ./consumer/mosaicxec_package_consumer
+
+  apple-metal-backend:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Metal backend
+        run: cmake -S . -B build-metal -DMOSAICXEC_BUILD_TESTS=ON -DMOSAICXEC_BUILD_METAL=ON -DMOSAICXEC_BUILD_BENCHMARKS=ON -DMOSAICXEC_WARNINGS_AS_ERRORS=ON
+      - name: Build Metal backend and benchmark
+        run: cmake --build build-metal --parallel
+      - name: Portable contracts with Metal linked
+        run: ctest --test-dir build-metal --output-on-failure
+      - name: Install complete Apple package
+        run: cmake --install build-metal --prefix "${{ github.workspace }}/install-metal"

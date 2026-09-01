@@ -1,21 +1,23 @@
 # Integrating MosaicXEC
 
-MosaicXEC is designed as an external execution engine with deep host integration through explicit provider contracts. The engine must not depend on host-specific loader, process, graphics, UI, or lifecycle subsystems.
+MosaicXEC is an external execution engine with deep host integration through explicit provider contracts. The engine must not depend on host-specific loader, process, graphics, UI, lifecycle, or guest-ISA translator implementations.
 
 ## Dependency direction
 
 ```text
-host application
-  loader / VM / emulator / DBT / graphics / lifecycle
-                       |
-                 host adapter
-                       |
-             MosaicXEC public API
-                       |
-  XIR / cache / traces / scheduler / CPU / accelerators
+host application / runtime
+        |            \
+        |             +--> guest frontend / translator
+        |                         |
+        |                        XIR
+        |                         |
+        +------------------> MosaicXEC
+                              |
+                   cache / traces / scheduler
+                       CPU / accelerators
 ```
 
-The host adapter is intentionally allowed to be tightly integrated with its application. Only the dependency direction is constrained: MosaicXEC never includes or calls application-private types directly.
+The host adapter may be tightly integrated with its application. Only dependency direction is constrained: MosaicXEC never includes application-private types and never depends on a guest-specific translator.
 
 ## CMake package
 
@@ -32,6 +34,8 @@ For repository/superproject development, the same public target is available aft
 add_subdirectory(path/to/MosaicXEC)
 target_link_libraries(my_runtime PRIVATE mosaicxec::core)
 ```
+
+Apple hosts that use the accelerator backend link `mosaicxec::metal` in addition to `mosaicxec::core`.
 
 Applications should link public MosaicXEC targets rather than reaching into its source tree.
 
@@ -52,13 +56,30 @@ mosaic::exec::setXECHostServices(services);
 
 The returned Metal device is borrowed. MosaicXEC does not release it.
 
-This is important for applications that already centralize graphics ownership. For example, Mosaic can inject its existing process-wide `GraphicsBridge::nativeMetalDevice()` so graphics translation and XEC use the same native device instead of creating parallel Metal ownership domains.
+For Mosaic this means XEC reuses the existing process-wide `GraphicsBridge::nativeMetalDevice()` rather than creating a parallel Metal ownership domain.
 
-## What remains host-owned
+## Translator boundary
 
-A host should normally keep:
+MosaicXEC deliberately does **not** ship a generic `dbt` target. Guest decoding and translation products live outside the execution engine.
 
-- guest ISA/bytecode decoding and frontend-specific lowering;
+Within the Mosaic project family:
+
+- `CTRLZer0/MosaicX86-64` owns x86-64 decoding/addressing, its `TranslationEngine`, x86-64 -> AArch64 AOT compilation, translated artifacts/carriers, Darwin x86-64 ABI/runtime and x86-specific tests/tooling.
+- MosaicXEC owns guest-agnostic XIR execution, caches, traces, profiling, scheduling, CPU execution and accelerator tiers.
+- Mosaic owns product/runtime orchestration, reusable loader/process infrastructure, signing, graphics ownership, runner isolation and mobile-host integration.
+
+The intended rule is:
+
+> MosaicX86-64 generates/translates; MosaicXEC executes/optimizes; Mosaic orchestrates.
+
+MosaicX86-64 may consume MosaicXEC public execution contracts when useful, but MosaicXEC must never depend back on MosaicX86-64.
+
+## What remains host/frontend-owned
+
+A host or frontend should normally keep:
+
+- guest ISA or bytecode decoding;
+- ISA-specific lowering/translation policy;
 - process and application lifecycle;
 - executable/dynamic-code intent policy;
 - loader and image ownership;
@@ -80,26 +101,26 @@ The reusable engine owns:
 - accelerator admission/scheduling;
 - Metal Hot/Dataflow/Stitched implementations;
 - in-flight ownership and guest-memory hazard tracking;
+- Virtual JIT metadata/gateway contracts;
 - backend telemetry and benchmark surfaces.
 
 ## Mosaic integration target
 
-Mosaic should eventually consume MosaicXEC as an external CMake dependency while retaining Mosaic-specific adapters around its existing boundaries:
+The intended Mosaic dependency shape is:
 
 ```text
-DynamicExecutionIntent / Virtual JIT gateway / DBT frontend
-                         |
-                 Mosaic XEC adapter
-                         |
-                      XIR API
-                         |
-                     MosaicXEC
-                         |
-        host services -> GraphicsBridge device
+                       Mosaic
+       loader / process / signing / graphics / runtime
+                 /                         \
+                /                           \
+       MosaicX86-64                     MosaicXEC
+ x86 frontend + AOT/runtime       generic execution backend
+                \                           /
+                 \------ public contracts-/
 ```
 
-This preserves the current close integration without making the engine Mosaic-specific.
+Mosaic-specific adapters bind host services, lifecycle/invalidation and product policy. XEC implementation files should no longer be duplicated inside Mosaic once the external dependency path is enabled.
 
 ## Versioning
 
-Consumers should pin MosaicXEC to a tested version or commit. The C++ ABI is still research-grade; stable package targets do not yet imply a stable binary ABI.
+Consumers should pin MosaicXEC to a tested version or commit. The C++ ABI is still research-grade; stable package target names do not yet imply a stable binary ABI.

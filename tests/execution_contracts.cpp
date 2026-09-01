@@ -11,15 +11,9 @@
 #include <mosaic/exec/XECJITBridge.h>
 #include <mosaic/exec/XECTraceMaterializer.h>
 #include <mosaic/exec/XECWorkload.h>
-#if MOSAICXEC_HAS_DBT
-#include <mosaic/dbt/TranslationEngine.h>
-#endif
 using namespace mosaic::exec;
 namespace {
 XIRInstruction op(XIROpcode code,uint32_t dst=0,uint32_t a=0,uint32_t b=0,uint64_t imm=0){return{static_cast<uint32_t>(code),dst,a,b,imm};}
-#if MOSAICXEC_HAS_DBT
-class Decoder final:public mosaic::dbt::GuestBlockDecoder{public:mosaic::dbt::DBTStatus decodeBlock(uint64_t,std::span<const std::byte>,std::vector<XIRInstruction>&out)override{out={op(XIROpcode::Nop)};return mosaic::dbt::DBTStatus::ok();}};
-#endif
 }
 int main(){
     const std::array cpuProgram={op(XIROpcode::MoveImmediate,0,0,0,2),op(XIROpcode::MoveImmediate,1,0,0,3),op(XIROpcode::Add,2,0,1),op(XIROpcode::Halt)};
@@ -34,9 +28,5 @@ int main(){
     XECVirtualJITRegistry registry;XECVirtualJITMutation mutation;assert(registry.registerRegion(0x100000,4096,XECGuestProtection::Read|XECGuestProtection::Write,mutation,diagnostic));const auto firstGeneration=mutation.generation;assert(registry.protectRange(0x100000,4096,XECGuestProtection::Read|XECGuestProtection::Execute,mutation,diagnostic));assert(mutation.generation>firstGeneration);auto region=registry.lookup(0x100100);assert(region&&region->logicallyExecutable()&&!region->logicallyWritable());assert((MosaicXECJITHostProtection(MOSAIC_XEC_GUEST_PROT_EXEC)&MOSAIC_XEC_GUEST_PROT_EXEC)==0);
 
     uint32_t encoded=0;assert(encodeXECARM64GatewayBranch(0x4000,0x5000,false,encoded));auto indirect=decodeXECARM64IndirectBranch(0xd61f0200U);assert(indirect.supported()&&indirect.targetRegister==16);
-
-#if MOSAICXEC_HAS_DBT
-    mosaic::dbt::TranslationEngine engine;Decoder decoder;std::array<std::byte,4> bytes{};mosaic::dbt::XIRTranslatedBlock translated;assert(engine.translateToXIR({.guestPC=0x3000,.generation=7,.guestCode=bytes,.fallthroughGuestAddress=0x3010},decoder,cache,translated));assert(translated.translation);assert(translated.translation->metadata.fallthroughGuestAddress==0x3010);
-#endif
     return 0;
 }
