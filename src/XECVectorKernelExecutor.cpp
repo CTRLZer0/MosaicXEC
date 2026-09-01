@@ -28,6 +28,8 @@ namespace {
 
 [[nodiscard]] bool planMatches(const XECCompiledProgram& program,
                                const XECWaveKernelPlan& plan) noexcept {
+    if (program.regionByPC.size() != program.instructions.size())
+        return false;
     if (plan.regions.size() != program.regions.size())
         return false;
     if (plan.executionPlanIdentity != 0 && program.executionPlanIdentity != 0 &&
@@ -166,6 +168,20 @@ inline void executeSIMDPair(const XECFastOperation& first,
             registers[first.source0], registers[second.source0]);
         registers[first.destination] = vgetq_lane_u64(result, 0);
         registers[second.destination] = vgetq_lane_u64(result, 1);
+    } else if constexpr (Opcode == XIROpcode::ShiftLeft) {
+        const uint64x2_t lhs = makeU64Pair(
+            registers[first.source0], registers[second.source0]);
+        const uint64x2_t result = vshlq_u64(lhs, makeShiftPair(
+            registers[first.source1], registers[second.source1], false));
+        registers[first.destination] = vgetq_lane_u64(result, 0);
+        registers[second.destination] = vgetq_lane_u64(result, 1);
+    } else if constexpr (Opcode == XIROpcode::ShiftRight) {
+        const uint64x2_t lhs = makeU64Pair(
+            registers[first.source0], registers[second.source0]);
+        const uint64x2_t result = vshlq_u64(lhs, makeShiftPair(
+            registers[first.source1], registers[second.source1], true));
+        registers[first.destination] = vgetq_lane_u64(result, 0);
+        registers[second.destination] = vgetq_lane_u64(result, 1);
     } else {
         const uint64x2_t lhs = makeU64Pair(
             registers[first.source0], registers[second.source0]);
@@ -182,12 +198,6 @@ inline void executeSIMDPair(const XECFastOperation& first,
             result = vorrq_u64(lhs, rhs);
         else if constexpr (Opcode == XIROpcode::BitXor)
             result = veorq_u64(lhs, rhs);
-        else if constexpr (Opcode == XIROpcode::ShiftLeft)
-            result = vshlq_u64(lhs, makeShiftPair(
-                registers[first.source1], registers[second.source1], false));
-        else if constexpr (Opcode == XIROpcode::ShiftRight)
-            result = vshlq_u64(lhs, makeShiftPair(
-                registers[first.source1], registers[second.source1], true));
         registers[first.destination] = vgetq_lane_u64(result, 0);
         registers[second.destination] = vgetq_lane_u64(result, 1);
     }
@@ -411,8 +421,6 @@ XECExecutionResult XECDispatchlessCPUExecutor::execute(
         const auto& region = program.regions[token - 1];
         const auto& planned = plan.regions[token - 1];
         const uint64_t remainingBudget = instructionBudget - consumed;
-        // Admission requires a real reduction in opcode decisions. A serial
-        // one-op-per-wave region stays on the proven replicated fast path.
         if (region.constant || region.startPC != pc ||
             remainingBudget < region.instructionCount || !planned.enabled ||
             planned.groupCount >= region.operationCount) {
@@ -477,7 +485,8 @@ XECPairedExecutionResult XECSIMDCPUExecutor::executePair(
     result.second = fallback.execute(program, memory, second, instructionBudget);
     return result;
 #else
-    if (program.empty() || first.status != static_cast<uint32_t>(XECStatus::Running) ||
+    if (program.empty() || program.regionByPC.size() != program.instructions.size() ||
+        first.status != static_cast<uint32_t>(XECStatus::Running) ||
         second.status != static_cast<uint32_t>(XECStatus::Running) ||
         first.programCounter != second.programCounter) {
         result.first = fallback.execute(program, memory, first, instructionBudget);
