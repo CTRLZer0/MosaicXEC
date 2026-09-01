@@ -10,7 +10,7 @@
 ![CPU: C++20](https://img.shields.io/badge/CPU-C%2B%2B20-2f6feb?style=flat-square)
 ![Accelerator: Metal](https://img.shields.io/badge/Accelerator-Metal-0ea5e9?style=flat-square)
 ![Status: experimental](https://img.shields.io/badge/Status-experimental-f59e0b?style=flat-square)
-![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-3da639?style=flat-square)
+![Licensing: AGPL / Commercial](https://img.shields.io/badge/Licensing-AGPL%20%2F%20Commercial-3da639?style=flat-square)
 
 [Overview](#overview) · [Architecture](#architecture) · [Capabilities](#capabilities) · [Build](#build) · [Embedding](#embedding)
 
@@ -175,11 +175,13 @@ See **[Integration guide](docs/integration.md)** for the detailed host-service a
 | `tests/` | Core, cache, execution and host-service contracts |
 | `tools/xec-bench/` | CPU/Metal benchmark tooling |
 | `cmake/` | Installable CMake package configuration |
-| `docs/` | Embedding and architecture guidance |
+| `docs/` | Embedding, architecture and licensing guidance |
 
 ## Documentation
 
 - **[Integration guide](docs/integration.md)** — dependency direction, host services and embedding examples.
+- **[Dual licensing](docs/DUAL_LICENSING.md)** — Community, Commercial and Private Preview channels.
+- **[Contributor License Agreement](docs/legal/CONTRIBUTOR_LICENSE_AGREEMENT.md)** — contributor rights required to preserve dual licensing.
 - **[Contributing](CONTRIBUTING.md)** — backend architecture and performance expectations.
 - **[Security policy](SECURITY.md)** — private vulnerability reporting guidance.
 
@@ -191,6 +193,12 @@ No backend is assumed to be faster by definition. Scheduling decisions should be
 
 ## Licensing
 
-Mosaic-owned source in this repository is licensed under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**.
+MosaicXEC follows the same three-channel licensing model as Mosaic for material whose copyright holders have granted the necessary rights:
 
-See [`LICENSE`](LICENSE).
+- **Community:** MosaicXEC-owned source is available under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**.
+- **Commercial / Professional:** authorized licensors may grant separate commercial or enterprise rights under [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) and an applicable Order Form.
+- **Private Preview:** non-public prerelease/testing builds may be supplied under [`LICENSE-PRIVATE-PREVIEW.md`](LICENSE-PRIVATE-PREVIEW.md).
+
+The commercial license covers only MosaicXEC-owned material. It does **not** grant rights to Mosaic, MosaicX86-64, MosaicAndroid, an embedding product, guest frontend code, Apple frameworks, platform SDKs or other separately licensed components unless expressly included by an authorized Licensor.
+
+See [`docs/DUAL_LICENSING.md`](docs/DUAL_LICENSING.md) for the complete policy.

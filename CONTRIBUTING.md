@@ -8,8 +8,9 @@ The project is intentionally separated from guest-specific translators. Contribu
 
 Before contributing, review:
 
-- [`README.md`](README.md) for ownership and public targets; and
-- [`docs/integration.md`](docs/integration.md) for dependency direction and host-service integration.
+- [`README.md`](README.md) for ownership and public targets;
+- [`docs/integration.md`](docs/integration.md) for dependency direction and host-service integration; and
+- [`docs/DUAL_LICENSING.md`](docs/DUAL_LICENSING.md) for the repository licensing model.
 
 ## Architecture rules
 
@@ -49,6 +50,14 @@ Do not assume Metal, CPU superinstructions or any other tier is universally fast
 
 MosaicXEC must not require private platform APIs, jailbreak primitives, unrestricted RWX mappings or runtime-generated writable executable CPU pages. Virtual JIT functionality represents guest execution metadata and routing contracts, not a mechanism for bypassing host executable-memory policy.
 
+## Contributor License Agreement
+
+MosaicXEC uses the Mosaic dual-licensing model. External contributions therefore require acceptance of [`docs/legal/CONTRIBUTOR_LICENSE_AGREEMENT.md`](docs/legal/CONTRIBUTOR_LICENSE_AGREEMENT.md) before merge so the contributor keeps copyright while granting the project sufficient rights to distribute accepted contributions under Community, Commercial and Private Preview terms.
+
+A pull request alone is not CLA acceptance unless the repository later enables an explicitly reviewed electronic acceptance workflow. Until then, maintainers must obtain a durable written acceptance before merging an external contribution.
+
+The CLA does not grant rights over host applications, guest frontends, Apple frameworks, SDK material or any other third-party component the contributor does not own.
+
 ## Pull requests
 
 A good pull request explains:
@@ -63,4 +72,6 @@ Prefer focused changes that can be reviewed independently.
 
 ## Licensing
 
-Mosaic-owned source in MosaicXEC is licensed under `AGPL-3.0-only`. By contributing, you must have the right to submit the material under the repository's licensing terms.
+Community releases of MosaicXEC-owned source use `AGPL-3.0-only`. Authorized licensors may separately offer MosaicXEC-owned material under the repository's Commercial or Private Preview terms. Third-party material retains its original rights and license requirements.
+
+By contributing, you must have the right to submit the material and, for external contributions, satisfy the CLA process described above.
