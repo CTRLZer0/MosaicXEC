@@ -59,13 +59,81 @@ constexpr size_t kRegisterCount = 32;
     };
 }
 
-[[nodiscard]] XECFastOperation constantMove(uint8_t destination,
-                                            uint64_t value) noexcept {
+[[nodiscard]] XIRInstruction constantMove(uint32_t destination,
+                                          uint64_t value) noexcept {
     return {
-        .immediate = value,
-        .opcode = static_cast<uint8_t>(XIROpcode::MoveImmediate),
+        .opcode = static_cast<uint32_t>(XIROpcode::MoveImmediate),
         .destination = destination,
+        .source0 = 0,
+        .source1 = 0,
+        .immediate = value,
     };
+}
+
+[[nodiscard]] bool specializeConstants(
+    std::span<const XIRInstruction> source,
+    std::vector<XIRInstruction>& specialized,
+    uint64_t& foldedCount) {
+    specialized.assign(source.begin(), source.end());
+
+    std::array<bool, kRegisterCount> known{};
+    std::array<uint64_t, kRegisterCount> values{};
+
+    for (size_t index = 0; index < source.size(); ++index) {
+        const auto& instruction = source[index];
+        const auto opcode = static_cast<XIROpcode>(instruction.opcode);
+
+        switch (opcode) {
+            case XIROpcode::Nop:
+                break;
+
+            case XIROpcode::MoveImmediate:
+                known[instruction.destination] = true;
+                values[instruction.destination] = instruction.immediate;
+                break;
+
+            case XIROpcode::Move:
+                if (known[instruction.source0]) {
+                    known[instruction.destination] = true;
+                    values[instruction.destination] = values[instruction.source0];
+                    specialized[index] = constantMove(
+                        instruction.destination, values[instruction.destination]);
+                    ++foldedCount;
+                } else {
+                    known[instruction.destination] = false;
+                }
+                break;
+
+            case XIROpcode::Add:
+            case XIROpcode::Subtract:
+            case XIROpcode::BitAnd:
+            case XIROpcode::BitOr:
+            case XIROpcode::BitXor:
+            case XIROpcode::ShiftLeft:
+            case XIROpcode::ShiftRight:
+                if (known[instruction.source0] && known[instruction.source1]) {
+                    known[instruction.destination] = true;
+                    values[instruction.destination] = foldBinary(
+                        opcode,
+                        values[instruction.source0],
+                        values[instruction.source1]);
+                    specialized[index] = constantMove(
+                        instruction.destination, values[instruction.destination]);
+                    ++foldedCount;
+                } else {
+                    known[instruction.destination] = false;
+                }
+                break;
+
+            case XIROpcode::Load64:
+            case XIROpcode::Store64:
+            case XIROpcode::CompareEqual:
+            case XIROpcode::BranchIf:
+            case XIROpcode::Halt:
+                return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -84,6 +152,7 @@ bool optimizeXECCompiledRegions(XECCompiledProgram& program,
     try {
         std::vector<XECFastOperation> optimized;
         optimized.reserve(program.fastOperations.size());
+        std::vector<XIRInstruction> specialized;
 
         uint64_t totalElided = 0;
         uint64_t totalFolded = 0;
@@ -100,22 +169,32 @@ bool optimizeXECCompiledRegions(XECCompiledProgram& program,
             if (region.constant) {
                 // Constant regions already represent the strongest safe form:
                 // only final architectural register patches execute at runtime.
-                totalElided += region.instructionCount;
-                if (region.patchCount < region.instructionCount)
-                    totalElided -= region.patchCount;
+                if (region.patchCount <= region.instructionCount)
+                    totalElided += region.instructionCount - region.patchCount;
                 continue;
             }
 
             const auto source = std::span<const XIRInstruction>(program.instructions)
                 .subspan(region.startPC, region.instructionCount);
+
+            uint64_t regionFolded = 0;
+            if (!specializeConstants(source, specialized, regionFolded)) {
+                diagnostic = "non-pure instruction leaked into a fused pure region";
+                return false;
+            }
+
+            // Run the existing liveness engine *after* specialization. Constant
+            // folding can sever dependencies and expose additional dead writes;
+            // a one-pass DCE on the original region would miss those producers.
             const auto liveness = buildXIRLivenessPlan(
-                source,
+                specialized,
                 {
                     .liveOutRegisterMask = kAllRegistersLive,
                     .predicateLiveOut = false,
                     .preservePreciseObservationState = false,
                 });
-            if (!liveness.succeeded() || liveness.plan.liveAfter.size() != source.size()) {
+            if (!liveness.succeeded() ||
+                liveness.plan.liveAfter.size() != specialized.size()) {
                 diagnostic = liveness.diagnostic.empty()
                     ? "failed to build XIR liveness for fused region"
                     : liveness.diagnostic;
@@ -128,87 +207,20 @@ bool optimizeXECCompiledRegions(XECCompiledProgram& program,
             }
             region.operationOffset = static_cast<uint32_t>(optimized.size());
 
-            std::array<bool, kRegisterCount> known{};
-            std::array<uint64_t, kRegisterCount> values{};
-
             ++stats.optimizedRegions;
             stats.originalOperations += source.size();
+            stats.constantInstructionsFolded += regionFolded;
+            totalFolded += regionFolded;
 
-            for (size_t index = 0; index < source.size(); ++index) {
-                const auto& instruction = source[index];
-                const auto opcode = static_cast<XIROpcode>(instruction.opcode);
-
+            for (size_t index = 0; index < specialized.size(); ++index) {
+                const auto& instruction = specialized[index];
                 if (xirInstructionIsDeadPureWrite(
                         instruction, liveness.plan.liveAfter[index])) {
                     ++stats.deadInstructionsElided;
                     ++totalElided;
-                    if (opcode != XIROpcode::Nop) {
-                        // There cannot be a read of this value before a later
-                        // overwrite, otherwise liveness would keep the write.
-                        known[instruction.destination] = false;
-                    }
                     continue;
                 }
-
-                switch (opcode) {
-                    case XIROpcode::Nop:
-                        ++stats.deadInstructionsElided;
-                        ++totalElided;
-                        break;
-
-                    case XIROpcode::MoveImmediate:
-                        known[instruction.destination] = true;
-                        values[instruction.destination] = instruction.immediate;
-                        optimized.push_back(compact(instruction));
-                        break;
-
-                    case XIROpcode::Move:
-                        if (known[instruction.source0]) {
-                            known[instruction.destination] = true;
-                            values[instruction.destination] = values[instruction.source0];
-                            optimized.push_back(constantMove(
-                                static_cast<uint8_t>(instruction.destination),
-                                values[instruction.destination]));
-                            ++stats.constantInstructionsFolded;
-                            ++totalFolded;
-                        } else {
-                            known[instruction.destination] = false;
-                            optimized.push_back(compact(instruction));
-                        }
-                        break;
-
-                    case XIROpcode::Add:
-                    case XIROpcode::Subtract:
-                    case XIROpcode::BitAnd:
-                    case XIROpcode::BitOr:
-                    case XIROpcode::BitXor:
-                    case XIROpcode::ShiftLeft:
-                    case XIROpcode::ShiftRight:
-                        if (known[instruction.source0] && known[instruction.source1]) {
-                            known[instruction.destination] = true;
-                            values[instruction.destination] = foldBinary(
-                                opcode,
-                                values[instruction.source0],
-                                values[instruction.source1]);
-                            optimized.push_back(constantMove(
-                                static_cast<uint8_t>(instruction.destination),
-                                values[instruction.destination]));
-                            ++stats.constantInstructionsFolded;
-                            ++totalFolded;
-                        } else {
-                            known[instruction.destination] = false;
-                            optimized.push_back(compact(instruction));
-                        }
-                        break;
-
-                    case XIROpcode::Load64:
-                    case XIROpcode::Store64:
-                    case XIROpcode::CompareEqual:
-                    case XIROpcode::BranchIf:
-                    case XIROpcode::Halt:
-                        diagnostic = "non-pure instruction leaked into a fused pure region";
-                        return false;
-                }
+                optimized.push_back(compact(instruction));
             }
 
             const size_t operationCount = optimized.size() - region.operationOffset;
