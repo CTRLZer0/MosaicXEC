@@ -22,11 +22,13 @@
 
 **MosaicXEC — eXecution Compilation** is a standalone heterogeneous execution backend extracted from [Mosaic](https://github.com/CTRLZer0/Mosaic).
 
-External frontends lower work into validated **XIR**. MosaicXEC then owns the reusable machinery for CPU execution, translation caching, traces, profiling, adaptive scheduling, hot-block admission, in-flight ownership, guest-memory hazards and optional Apple Metal execution tiers.
+External frontends lower work into validated **XIR**. MosaicXEC then owns the reusable machinery for CPU execution, translation caching, traces, profiling, adaptive scheduling, persistent execution knowledge, hot-block admission, in-flight ownership, guest-memory hazards and optional Apple Metal execution tiers.
 
 > **Frontends describe work. XEC decides how to execute it. The host owns product lifecycle and platform resources.**
 
 MosaicXEC is deliberately guest-ISA neutral. It does not contain an x86 decoder, Android runtime or product-specific loader. Those layers remain separate so the execution engine can be reused by translators, emulators, virtual CPUs and compatibility runtimes without reverse dependencies.
+
+Persistent adaptive execution allows XEC to retain factual hotness, timing and trace evidence across process lifetimes while keeping runtime mappings, live machine state and product cache ownership outside the engine. XEC persists evidence rather than backend policy, so every new run still uses the current scheduler and cost model.
 
 > [!IMPORTANT]
 > MosaicXEC is experimental infrastructure. Its CPU and Metal execution surfaces are research-grade and must be benchmarked and validated for each workload rather than assumed to outperform a native/JIT baseline.
@@ -45,7 +47,8 @@ frontend / translator / emulator / virtual CPU
                     │
                     ▼
         cache · traces · profiler
-         scheduler · cost model
+      persistent evidence · scheduler
+               cost model
              /             \
             /               \
        CPU XEC          Metal XEC
@@ -66,7 +69,7 @@ frontend / translator / emulator / virtual CPU
 | [Mosaic](https://github.com/CTRLZer0/Mosaic) | Product/runtime orchestration, loader/process, signing, graphics/device ownership and platform integration |
 | [MosaicX86-64](https://github.com/CTRLZer0/MosaicX86-64) | x86-64 decoding, AOT translation, translated artifacts and Darwin x86 runtime |
 | [MosaicAndroid](https://github.com/CTRLZer0/MosaicAndroid) | Android package, DEX, JNI, ELF and Android runtime semantics |
-| **MosaicXEC** | Guest-neutral XIR execution, optimization, scheduling and accelerator backends |
+| **MosaicXEC** | Guest-neutral XIR execution, optimization, scheduling, persistent execution knowledge and accelerator backends |
 
 **MosaicX86-64 generates/translates x86 work, MosaicXEC executes/optimizes generic XIR workloads, and Mosaic orchestrates host/product resources.** MosaicXEC must never depend on MosaicX86-64.
 
@@ -79,6 +82,7 @@ frontend / translator / emulator / virtual CPU
 | Conservative guest-memory footprint analysis | **Implemented** |
 | Generational translation cache | **Implemented** |
 | Trace profiling / planning / materialization | **Implemented experimental infrastructure** |
+| Persistent adaptive evidence / stable trace remapping | **Implemented experimental infrastructure** |
 | CPU scalar execution | **Implemented** |
 | Static CPU superinstruction execution | **Implemented experimental fast path** |
 | Adaptive profiler / scheduler / cost model | **Implemented experimental infrastructure** |
@@ -93,7 +97,7 @@ The Metal path is optional. `mosaicxec::core` remains usable without Apple frame
 
 ## Public CMake targets
 
-- `mosaicxec::core` — XIR, analysis, CPU execution, cache/traces, profiling/scheduling, ownership/hazards and Virtual JIT/gateway contracts.
+- `mosaicxec::core` — XIR, analysis, CPU execution, cache/traces, profiling/scheduling, persistent adaptive state, ownership/hazards and Virtual JIT/gateway contracts.
 - `mosaicxec::metal` — optional Metal execution tiers and adaptive Metal bridge.
 
 Guest-specific translation targets intentionally live outside this repository.
@@ -103,6 +107,8 @@ Guest-specific translation targets intentionally live outside this repository.
 MosaicXEC does not require unrestricted writable executable CPU memory. Virtual JIT regions represent logical guest execution metadata while host backing remains ordinary non-executable data. CPU execution uses statically compiled code paths; Apple accelerator execution uses public Metal mechanisms.
 
 The project does not require private platform APIs or jailbreak primitives.
+
+Persistent adaptive state contains learned metadata only. It never serializes live stacks, registers, host pointers, executable mappings, Metal objects or in-flight resources.
 
 ## Build
 
@@ -162,7 +168,9 @@ target_link_libraries(my_runtime PRIVATE mosaicxec::core)
 
 On Apple platforms, hosts that already own a Metal device can inject it through `XECHostServices`; Mosaic uses this boundary to keep graphics and execution in one device-ownership domain.
 
-See **[Integration guide](docs/integration.md)** for the detailed host-service and dependency model.
+Persistent knowledge follows the same ownership rule: XEC serializes a bounded versioned blob, while the embedding host owns filesystem/database storage, atomic publication and cache invalidation policy.
+
+See **[Integration guide](docs/integration.md)** for the detailed host-service and dependency model and **[Persistent adaptive execution](docs/persistent-adaptive-execution.md)** for warm-start, DBT/emulator and storage contracts.
 
 ## Repository
 
@@ -180,6 +188,7 @@ See **[Integration guide](docs/integration.md)** for the detailed host-service a
 ## Documentation
 
 - **[Integration guide](docs/integration.md)** — dependency direction, host services and embedding examples.
+- **[Persistent adaptive execution](docs/persistent-adaptive-execution.md)** — content identities, warm-start evidence, trace remapping and DBT/emulator integration.
 - **[Dual licensing](docs/DUAL_LICENSING.md)** — Community, Commercial and Private Preview channels.
 - **[Contributor License Agreement](docs/legal/CONTRIBUTOR_LICENSE_AGREEMENT.md)** — contributor rights required to preserve dual licensing.
 - **[Contributing](CONTRIBUTING.md)** — backend architecture and performance expectations.
@@ -188,6 +197,8 @@ See **[Integration guide](docs/integration.md)** for the detailed host-service a
 ## Engineering principles
 
 MosaicXEC should remain generic, measurable and reusable. Guest-specific decode/ABI policy belongs in the frontend that owns that guest. New execution fast paths should preserve canonical XIR semantics, keep correctness fallbacks available, avoid unnecessary allocations or synchronization in hot paths, and earn complexity through measured improvements.
+
+Persistent execution state follows the same rule: **persist evidence, not policy**. Runtime mappings and residency are ephemeral; content identity, measured behavior and stable trace topology may be retained when their semantic domain remains valid.
 
 No backend is assumed to be faster by definition. Scheduling decisions should be driven by capability, residency and measured cost.
 
