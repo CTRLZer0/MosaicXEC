@@ -10,6 +10,8 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
+#include <utility>
 
 namespace mosaic::exec {
 namespace {
@@ -65,6 +67,14 @@ void appendDouble(std::vector<std::byte>& out, double value) {
     appendU64(out, std::bit_cast<uint64_t>(value));
 }
 
+void appendIdentity(std::vector<std::byte>& out,
+                    const XECPersistentWorkloadIdentity& identity) {
+    appendU8(out, static_cast<uint8_t>(identity.kind));
+    appendU64(out, identity.contentHash);
+    appendU64(out, identity.domainHash);
+    appendU32(out, identity.semanticVersion);
+}
+
 struct Reader {
     std::span<const std::byte> bytes;
     size_t offset = 0;
@@ -98,6 +108,14 @@ struct Reader {
         value = std::bit_cast<double>(bits);
         return std::isfinite(value) && value >= 0.0;
     }
+    [[nodiscard]] bool readIdentity(XECPersistentWorkloadIdentity& identity) {
+        uint8_t kind = 0;
+        if (!readU8(kind) || !readU64(identity.contentHash) ||
+            !readU64(identity.domainHash) || !readU32(identity.semanticVersion))
+            return false;
+        identity.kind = static_cast<XECWorkloadKind>(kind);
+        return validKind(identity.kind) && identity.valid();
+    }
 };
 
 [[nodiscard]] bool identityLess(const XECPersistentWorkloadIdentity& lhs,
@@ -116,6 +134,12 @@ void capProfilerEvidence(XECProfilerEvidence& evidence, uint64_t cap) noexcept {
     evidence.metalExecutions = std::min(evidence.metalExecutions, cap);
 }
 
+[[nodiscard]] uint64_t saturatingAdd(uint64_t lhs, uint64_t rhs) noexcept {
+    return lhs > std::numeric_limits<uint64_t>::max() - rhs
+        ? std::numeric_limits<uint64_t>::max()
+        : lhs + rhs;
+}
+
 }  // namespace
 
 size_t XECPersistentWorkloadIdentityHash::operator()(
@@ -124,6 +148,12 @@ size_t XECPersistentWorkloadIdentityHash::operator()(
     hash = mixHash(hash, static_cast<size_t>(key.domainHash));
     hash = mixHash(hash, static_cast<size_t>(key.semanticVersion));
     return mixHash(hash, static_cast<size_t>(key.kind));
+}
+
+size_t XECPersistentState::TransitionKeyHash::operator()(
+    const TransitionKey& key) const noexcept {
+    size_t hash = XECPersistentWorkloadIdentityHash{}(key.from);
+    return mixHash(hash, XECPersistentWorkloadIdentityHash{}(key.to));
 }
 
 XECPersistentWorkloadIdentity makeXECPersistentWorkloadIdentity(
@@ -143,12 +173,14 @@ XECPersistentWorkloadIdentity makeXECPersistentWorkloadIdentity(
 XECPersistentState::XECPersistentState(XECPersistentStateLimits limits)
     : limits_(limits) {
     if (limits_.maxRecords == 0) limits_.maxRecords = 1;
+    if (limits_.maxTransitions == 0) limits_.maxTransitions = 1;
     if (limits_.maxExecutionSamplesPerRecord == 0)
         limits_.maxExecutionSamplesPerRecord = 1;
     if (limits_.maxCompilationSamplesPerRecord == 0)
         limits_.maxCompilationSamplesPerRecord = 1;
     if (limits_.maxBlobBytes < 64) limits_.maxBlobBytes = 64;
     records_.reserve(std::min<size_t>(limits_.maxRecords, 1024));
+    transitions_.reserve(std::min<size_t>(limits_.maxTransitions, 4096));
 }
 
 bool XECPersistentState::capture(
@@ -218,16 +250,115 @@ bool XECPersistentState::restore(
     return true;
 }
 
+bool XECPersistentState::captureTransitions(
+    std::span<const XECPersistentBlockBinding> bindings,
+    const XECTraceProfiler& profiler,
+    std::string& diagnostic) {
+    diagnostic.clear();
+    try {
+        std::unordered_map<XECBlockKey, XECPersistentWorkloadIdentity, XECBlockKeyHash> inverse;
+        inverse.reserve(bindings.size());
+        for (const auto& binding : bindings) {
+            if (!binding.identity.valid() || binding.identity.kind != XECWorkloadKind::Block) {
+                diagnostic = "trace binding contains a non-block persistent identity";
+                return false;
+            }
+            const auto [it, inserted] = inverse.emplace(binding.runtimeBlock, binding.identity);
+            if (!inserted && !(it->second == binding.identity)) {
+                diagnostic = "one runtime block is bound to multiple persistent identities";
+                return false;
+            }
+        }
+
+        std::unordered_map<TransitionKey, uint64_t, TransitionKeyHash> pending;
+        const auto edges = profiler.snapshotEdges();
+        pending.reserve(edges.size());
+        for (const auto& edge : edges) {
+            const auto from = inverse.find(edge.key.from);
+            const auto to = inverse.find(edge.key.to);
+            if (from == inverse.end() || to == inverse.end() || edge.executions == 0) continue;
+            const TransitionKey key{from->second, to->second};
+            pending[key] = saturatingAdd(pending[key], edge.executions);
+        }
+
+        size_t newTransitions = 0;
+        for (const auto& [key, executions] : pending) {
+            (void)executions;
+            if (!transitions_.contains(key)) ++newTransitions;
+        }
+        if (newTransitions > limits_.maxTransitions - transitions_.size()) {
+            diagnostic = "persistent trace transition limit reached";
+            return false;
+        }
+        for (const auto& [key, executions] : pending)
+            transitions_[key] = saturatingAdd(transitions_[key], executions);
+        return true;
+    } catch (...) {
+        diagnostic = "allocation failure while capturing trace transitions";
+        return false;
+    }
+}
+
+size_t XECPersistentState::restoreTransitions(
+    std::span<const XECPersistentBlockBinding> bindings,
+    XECTraceProfiler& profiler,
+    std::string& diagnostic) const {
+    diagnostic.clear();
+    try {
+        std::unordered_map<XECPersistentWorkloadIdentity, XECBlockKey,
+                           XECPersistentWorkloadIdentityHash> current;
+        current.reserve(bindings.size());
+        for (const auto& binding : bindings) {
+            if (!binding.identity.valid() || binding.identity.kind != XECWorkloadKind::Block) {
+                diagnostic = "trace binding contains a non-block persistent identity";
+                return 0;
+            }
+            const auto [it, inserted] = current.emplace(binding.identity, binding.runtimeBlock);
+            if (!inserted && !(it->second == binding.runtimeBlock)) {
+                diagnostic = "one persistent identity is bound to multiple runtime blocks";
+                return 0;
+            }
+        }
+
+        size_t restored = 0;
+        for (const auto& [key, executions] : transitions_) {
+            const auto from = current.find(key.from);
+            const auto to = current.find(key.to);
+            if (from == current.end() || to == current.end()) continue;
+            if (!profiler.recordTransition(from->second, to->second, executions)) {
+                diagnostic = "trace profiler rejected a restored transition";
+                return restored;
+            }
+            ++restored;
+        }
+        return restored;
+    } catch (...) {
+        diagnostic = "allocation failure while restoring trace transitions";
+        return 0;
+    }
+}
+
 bool XECPersistentState::erase(XECPersistentWorkloadIdentity identity) {
-    return records_.erase(identity) != 0;
+    const bool erased = records_.erase(identity) != 0;
+    for (auto it = transitions_.begin(); it != transitions_.end();) {
+        if (it->first.from == identity || it->first.to == identity)
+            it = transitions_.erase(it);
+        else
+            ++it;
+    }
+    return erased;
 }
 
 void XECPersistentState::clear() {
     records_.clear();
+    transitions_.clear();
 }
 
 XECPersistentStateSnapshot XECPersistentState::snapshot() const {
-    XECPersistentStateSnapshot result{.recordCount = records_.size()};
+    XECPersistentStateSnapshot result{
+        .recordCount = records_.size(),
+        .transitionCount = transitions_.size(),
+    };
     for (const auto& [identity, record] : records_) {
         (void)identity;
         result.executionSampleCount += record.evidence.costs.executionSamples.size();
@@ -241,18 +372,27 @@ bool XECPersistentState::serialize(std::vector<std::byte>& blob,
     diagnostic.clear();
     blob.clear();
     try {
-        std::vector<const std::pair<const XECPersistentWorkloadIdentity, Record>*> ordered;
-        ordered.reserve(records_.size());
-        for (const auto& entry : records_) ordered.push_back(&entry);
-        std::sort(ordered.begin(), ordered.end(), [](const auto* lhs, const auto* rhs) {
+        std::vector<const std::pair<const XECPersistentWorkloadIdentity, Record>*> orderedRecords;
+        orderedRecords.reserve(records_.size());
+        for (const auto& entry : records_) orderedRecords.push_back(&entry);
+        std::sort(orderedRecords.begin(), orderedRecords.end(), [](const auto* lhs, const auto* rhs) {
             return identityLess(lhs->first, rhs->first);
+        });
+
+        std::vector<const std::pair<const TransitionKey, uint64_t>*> orderedTransitions;
+        orderedTransitions.reserve(transitions_.size());
+        for (const auto& entry : transitions_) orderedTransitions.push_back(&entry);
+        std::sort(orderedTransitions.begin(), orderedTransitions.end(), [](const auto* lhs, const auto* rhs) {
+            if (!(lhs->first.from == rhs->first.from))
+                return identityLess(lhs->first.from, rhs->first.from);
+            return identityLess(lhs->first.to, rhs->first.to);
         });
 
         for (const auto byte : kMagic) appendU8(blob, byte);
         appendU32(blob, kXECPersistentStateFormatVersion);
-        appendU32(blob, static_cast<uint32_t>(ordered.size()));
+        appendU32(blob, static_cast<uint32_t>(orderedRecords.size()));
 
-        for (const auto* entry : ordered) {
+        for (const auto* entry : orderedRecords) {
             const auto& identity = entry->first;
             const auto& record = entry->second;
             if (record.evidence.costs.executionSamples.size() >
@@ -264,10 +404,7 @@ bool XECPersistentState::serialize(std::vector<std::byte>& blob,
                 return false;
             }
 
-            appendU8(blob, static_cast<uint8_t>(identity.kind));
-            appendU64(blob, identity.contentHash);
-            appendU64(blob, identity.domainHash);
-            appendU32(blob, identity.semanticVersion);
+            appendIdentity(blob, identity);
             appendU64(blob, record.executionEnvironmentHash);
 
             const auto& profiler = record.evidence.profiler;
@@ -306,6 +443,18 @@ bool XECPersistentState::serialize(std::vector<std::byte>& blob,
             }
         }
 
+        appendU32(blob, static_cast<uint32_t>(orderedTransitions.size()));
+        for (const auto* entry : orderedTransitions) {
+            appendIdentity(blob, entry->first.from);
+            appendIdentity(blob, entry->first.to);
+            appendU64(blob, entry->second);
+            if (blob.size() > limits_.maxBlobBytes - sizeof(uint64_t)) {
+                diagnostic = "persistent state exceeds blob size limit";
+                blob.clear();
+                return false;
+            }
+        }
+
         const uint64_t checksum = fnv1a(blob);
         appendU64(blob, checksum);
         if (blob.size() > limits_.maxBlobBytes) {
@@ -327,7 +476,7 @@ bool XECPersistentState::deserialize(
     std::string& diagnostic,
     XECPersistentStateLimits limits) {
     diagnostic.clear();
-    if (blob.size() < 4 + 4 + 4 + 8 || blob.size() > limits.maxBlobBytes) {
+    if (blob.size() < 4 + 4 + 4 + 4 + 8 || blob.size() > limits.maxBlobBytes) {
         diagnostic = "persistent state blob size is invalid";
         return false;
     }
@@ -360,21 +509,14 @@ bool XECPersistentState::deserialize(
     XECPersistentState parsed(limits);
     try {
         for (uint32_t index = 0; index < recordCount; ++index) {
-            uint8_t kindByte = 0;
             XECPersistentWorkloadIdentity identity;
             uint64_t environmentHash = 0;
-            if (!reader.readU8(kindByte) ||
-                !reader.readU64(identity.contentHash) ||
-                !reader.readU64(identity.domainHash) ||
-                !reader.readU32(identity.semanticVersion) ||
-                !reader.readU64(environmentHash)) {
+            if (!reader.readIdentity(identity) || !reader.readU64(environmentHash)) {
                 diagnostic = "persistent state record is truncated";
                 return false;
             }
-            identity.kind = static_cast<XECWorkloadKind>(kindByte);
-            if (!validKind(identity.kind) || !identity.valid() ||
-                parsed.records_.contains(identity)) {
-                diagnostic = "persistent state contains an invalid or duplicate identity";
+            if (parsed.records_.contains(identity)) {
+                diagnostic = "persistent state contains a duplicate identity";
                 return false;
             }
 
@@ -457,6 +599,28 @@ bool XECPersistentState::deserialize(
                 .executionEnvironmentHash = environmentHash,
                 .evidence = std::move(evidence),
             });
+        }
+
+        uint32_t transitionCount = 0;
+        if (!reader.readU32(transitionCount) || transitionCount > limits.maxTransitions) {
+            diagnostic = "persistent transition count exceeds limits";
+            return false;
+        }
+        parsed.transitions_.reserve(transitionCount);
+        for (uint32_t index = 0; index < transitionCount; ++index) {
+            TransitionKey key;
+            uint64_t executions = 0;
+            if (!reader.readIdentity(key.from) || !reader.readIdentity(key.to) ||
+                !reader.readU64(executions) || executions == 0 ||
+                key.from.kind != XECWorkloadKind::Block ||
+                key.to.kind != XECWorkloadKind::Block) {
+                diagnostic = "persistent trace transition is invalid";
+                return false;
+            }
+            if (!parsed.transitions_.emplace(key, executions).second) {
+                diagnostic = "persistent state contains a duplicate trace transition";
+                return false;
+            }
         }
     } catch (...) {
         diagnostic = "allocation failure while parsing persistent state";
