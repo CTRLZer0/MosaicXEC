@@ -1,103 +1,125 @@
 # MosaicXEC CPU performance targets
 
-This branch targets the removal of interpreter overhead from the CPU tier. The long-term stretch goal is **1,000 M+ equivalent XIR instructions/s** on suitable workloads, but no throughput claim is accepted until measured on physical hardware.
+This branch targets removal of interpreter overhead from the CPU tier without runtime-generated executable memory. Performance claims must always distinguish **raw dynamic XIR/s** from **equivalent XIR/s** after proven semantic elimination or exact result reuse.
 
-Two metrics must remain separate:
+## Current physical-device baseline
 
-- **raw dynamic XIR/s**: XIR operations that still execute dynamically;
-- **equivalent XIR/s**: original XIR semantics retired after proven folding, dead-work elimination, constant-region collapse or an exact guarded result-cache hit.
+The current strict benchmark is intentionally hostile to folding: 256 dependent XIR remain 256 optimized fast operations, with `elided = 0` and `folded = 0`.
 
-A billion equivalent XIR/s is meaningful only when the report also says which transformations removed work. It must never be presented as one billion generic dynamic interpreter dispatches per second.
+Device/build:
 
-## Optimization order
+- Apple M4, `iPad16,3`;
+- iPadOS 27.0 build `24A5430a`;
+- AppleClang 17.0.0;
+- iOS arm64 **Release**;
+- LTO enabled;
+- 500 warmups / 5,000 measured samples.
 
-1. validate once at compile time;
-2. hoist runtime-invariant checks out of execution;
-3. fuse maximal safe straight-line regions;
-4. update PC/step bookkeeping once per fused region;
-5. predecode compact operations and eliminate repeated opcode/register validation;
-6. apply constant/copy folding and liveness-driven dead-work elimination;
-7. cache immutable optimized execution plans so repeated XIR does not repeat validation, region discovery, liveness or specialization;
-8. memoize eligible pure regions with exact live-in comparison and bounded live-out patches;
-9. canonicalize hot region register topology and select **dispatchless AOT kernels**;
-10. pin region live-ins/temporaries in host locals/registers and write back only declared live-outs;
-11. vectorize independent dataflow with a portable SIMD tier (NEON on AArch64/Apple Silicon);
-12. fuse stable block sequences into guarded dispatchless trace kernels with side exits;
-13. preserve scalar fallbacks for partial budgets, arbitrary entry PCs, memory traps and control-flow edges;
-14. benchmark baseline dynamic execution, dispatchless execution, SIMD, semantic elimination, memo hits/misses and native references separately.
+Measured p50:
 
-The CPU fast path never allocates executable memory and never emits or patches host machine code at runtime.
+| Tier | p50 | Classification | Throughput |
+| --- | ---: | --- | ---: |
+| fused dynamic baseline | 458 ns | raw dynamic | **558.95 M XIR/s** |
+| static stencil v1 | 333 ns | raw dynamic | **768.77 M XIR/s** |
+| replicated-8 | 167 ns | raw dynamic | **1,532.93 M XIR/s** |
+| replicated + exact memo miss | 208 ns | raw dynamic | **1,230.77 M XIR/s** |
+| exact memo hit, amortized x64 | 16 ns | equivalent | **16,000 M XIR/s** |
 
-## Measured strict-dynamic baseline
+`replicated-8` is therefore the CPU throughput baseline that new raw tiers must beat. The old roadmap target of 800M-1B raw XIR/s is obsolete: the current implementation already exceeds 1B at p99 on this strict ALU workload.
 
-The first strict tier-by-tier device benchmark on an Apple M4 (`iPad16,3`) used a 256-XIR dependency chain specifically constructed to remain dynamic. The measured plan contained all 256 fast operations with **zero elided and zero folded instructions**.
+The 16B memo result is deliberately **not** raw throughput. The timed hit executes zero fast operations and measures exact guarded result reuse amortized over 64 calls.
 
-Build used for this baseline: AppleClang 17.0.0, iOS arm64 **Debug**, 500 warmups and 5,000 measured samples.
+## Revised optimization order
 
-```text
-strict-dynamic-chain
-source XIR:             256
-optimized fast ops:     256
-elided:                    0
-folded:                    0
-fused regions:             1
+1. validate XIR once and keep runtime validation off the hot path;
+2. fuse maximal safe pure regions and hoist PC/step bookkeeping;
+3. specialize/fold/elide only when semantics prove it safe;
+4. cache immutable optimized plans and persistent execution evidence;
+5. keep **replicated-8** as the current raw-throughput reference tier;
+6. reuse the existing XIR dataflow analysis to build one shared wave/kernel plan;
+7. remove per-XIR opcode selection inside homogeneous wave groups;
+8. execute independent 64-bit work through a portable SIMD tier, using NEON128 on AArch64;
+9. batch homogeneous execution contexts so NEON lanes remain useful even for serial guest dependency chains;
+10. canonicalize register topology and introduce larger signed AOT kernels with host-register pinning;
+11. fuse stable multi-block paths into guarded dispatchless trace kernels with side exits;
+12. extend the same planner/cost model to mixed ALU, memory and branch workloads;
+13. compare against a native-AOT semantic reference and a comparable DBT/JIT where possible.
 
-baseline p50:          500 ns
-raw dynamic:           512 M XIR/s
-```
+The CPU fast path never allocates executable memory and never emits, rewrites or patches host machine code at runtime.
 
-Experimental alternatives in the same run did not beat the fused baseline median:
+## Active work in this PR
 
-```text
-dynamic baseline       512 M raw XIR/s
-replicated-8           439 M raw XIR/s
-static stencil v1      323 M raw XIR/s
-```
+### Shared wave kernel plan
 
-`replicated-8` nevertheless produced a substantially tighter p99 in that run, so it remains interesting as a low-jitter execution policy rather than the default throughput path. The first three-wide static stencil catalog should likewise remain experimental: dispatching 86 stencil chunks for a 256-XIR region does not remove enough control overhead to justify itself on this workload.
-
-The same benchmark measured an exact region memo hit at 125 ns p50, or **2,048 M equivalent XIR/s**, but this number is intentionally classified as equivalent throughput because no dynamic fast operations execute on a hit.
-
-These measurements establish the next CPU goal: improve the **512 M raw dynamic XIR/s** path without relying on semantic elimination or repeated-input memoization.
-
-## Dispatchless execution roadmap
-
-Per-XIR opcode dispatch is not an architectural requirement. It exists only while the executor must decide at runtime which semantic operation every `XECFastOperation` represents. The next major CPU milestone is to move that decision to execution-plan construction and pay at most one runtime selection per region or hot trace.
-
-### Do not optimize only the switch
-
-Removing only the opcode `switch` is expected to provide a limited gain because the current fused executor still spends time on operation fetches, operand-index decoding, indirect virtual-register accesses and loop bookkeeping. Based on the current M4 baseline, **1.15x-1.4x** is a useful experimental range for isolated dispatch removal, not a performance promise:
+`XECWaveKernelPlan` is the common control-plane representation for dispatchless and SIMD execution. It reconstructs the optimized fast-operation view and delegates dependency proof to the existing `buildRegisterDataflowPlan()` implementation.
 
 ```text
-current raw baseline       512 M XIR/s
-1.15x experimental point  ~589 M XIR/s
-1.40x experimental point  ~717 M XIR/s
+optimized pure XIR
+      |
+      v
+existing XIRDataflowPlan
+      |
+      v
+wave kernel plan
+      |
+      +---- homogeneous opcode groups ----> dispatchless scalar
+      |
+      +---- independent same-op pairs ----> SIMD/NEON
 ```
 
-A successful dispatchless design should therefore remove the larger interpretation envelope, not merely replace a branch.
+There is deliberately no second liveness or dependency engine.
 
-### Canonical dispatchless kernels
+### Dispatchless wave execution
 
-Hot pure regions should be converted to a canonical register topology. Guest/XIR register numbers are alpha-renamed into compact local slots so structurally identical regions can share the same precompiled kernel even when their concrete register numbers differ.
+The first dispatchless tier moves opcode selection from every XIR to every homogeneous dataflow group. Within a covered group the host loop is opcode-specialized AOT code, so the executor no longer reloads and switches on the opcode for every operation.
+
+Admission is conservative: if a region would still require approximately one group per operation, it falls back to the proven `replicated-8` path rather than paying extra plan indirection for no reduction in dispatches.
+
+This phase does **not** yet claim complete dispatch elimination for arbitrary serial mixed-op traces. It is the reusable foundation for larger canonical kernels.
+
+### Intra-context SIMD / NEON
+
+Independent same-op instructions in one dataflow wave can be packed into 128-bit vectors. For the current 64-bit XIR register model, NEON provides two 64-bit lanes.
+
+Supported first-pass semantics:
+
+- `MoveImmediate`;
+- `Move`;
+- `Add` / `Subtract`;
+- `BitAnd` / `BitOr` / `BitXor`;
+- per-lane `ShiftLeft` / `ShiftRight` with XIR's `& 63` shift semantics.
+
+The implementation uses public compiler intrinsics from `<arm_neon.h>` and ordinary signed AArch64 code. Arm ACLE defines Advanced SIMD intrinsics for C/C++ and exposes them when `__ARM_NEON` is present. No JIT entitlement or executable-memory transition is involved.
+
+A serial dependency chain has width one and therefore should **not** be presented as an intra-context SIMD opportunity.
+
+### Inter-context NEON x2
+
+For serial guest code, the first useful vectorization strategy is to place two homogeneous execution contexts into the two 64-bit NEON lanes:
 
 ```text
-concrete region
-    |
-    v
-liveness + dataflow
-    |
-    v
-canonical slot assignment
-    |
-    v
-structural kernel key
-    |
-    +---- catalog hit ----> precompiled dispatchless kernel
-    |
-    +---- catalog miss ---> current fused executor
+context A r0 ----\
+                  > uint64x2_t r0
+context B r0 ----/
+
+same XIR semantic operation
+          |
+          v
+one NEON operation
+          |
+          +---- lane 0 -> context A
+          +---- lane 1 -> context B
 ```
 
-Example:
+This preserves every dynamic XIR operation for both contexts; aggregate throughput must therefore be reported as the sum of both real contexts, never as a fabricated single-context speedup.
+
+The initial pair executor packs declared live-ins and writes declared live-outs. A later persistent SoA/vector-state representation should remove repeated AoS<->SIMD packing when the scheduler keeps contexts batched across many regions.
+
+## Next dispatchless milestone: canonical AOT kernels
+
+Wave grouping removes dispatch only where dataflow exposes homogeneous work. The larger goal remains **zero per-XIR dispatch inside covered serial regions/traces**.
+
+Hot regions should be alpha-renamed into compact canonical slots:
 
 ```text
 ADD r17, r4,  r29
@@ -106,7 +128,7 @@ SUB r4,  r9,  r29
 AND r20, r4,  r17
 ```
 
-can be canonicalized to:
+becomes structurally:
 
 ```text
 s2 = ADD s0, s1
@@ -115,154 +137,127 @@ s0 = SUB s3, s1
 s4 = AND s0, s2
 ```
 
-The matching AOT kernel already exists in the signed application binary. Runtime data contains only the selected stable kernel ID and the live-in/live-out slot mapping. No host executable memory is generated, rewritten or patched.
+A catalog hit selects a precompiled/signed kernel. The kernel loads live-ins once, keeps temporaries in host locals/registers, executes the static scalar/NEON sequence, and stores only declared live-outs.
 
-### Register pinning is part of the milestone
+The success criterion is no longer merely "reach 1B raw XIR/s". `replicated-8` already measures 1.53B raw on the strict chain. Canonical kernels must instead do at least one of the following:
 
-The intended kernel shape is not another mini interpreter:
+- beat **1.53B raw XIR/s** on the same strict Release workload;
+- materially reduce host work/register traffic at similar throughput;
+- win on mixed emulator traces where replicated per-XIR dispatch and virtual-register indexing become more expensive;
+- improve p95/p99 latency without sacrificing correctness.
 
-```text
-load declared live-ins once
-    |
-    v
-host locals/registers
-    |
-    v
-static ALU / SIMD sequence
-    |
-    v
-store declared live-outs once
-```
+A catalog miss always falls back to existing execution tiers. Runtime state contains kernel IDs and operand/live-set data only; it never contains generated executable code.
 
-This removes, where the kernel covers the region:
+## Benchmark matrix
 
-- per-XIR opcode dispatch;
-- repeated `XECFastOperation` opcode/operand decoding;
-- repeated `state.registers[index]` source/destination lookup;
-- most per-operation loop bookkeeping;
-- unnecessary architectural register write-back for XIR temporaries.
+The dedicated `mosaicxec-vector-bench` must keep these workloads separate:
 
-The compiler is then free to perform ordinary AOT instruction scheduling and host register allocation across the complete kernel.
+### `strict-dynamic-chain`
 
-### Performance hypothesis
+A 256-XIR serial dependency chain. Use it to measure:
 
-The roadmap treats the following as **benchmark hypotheses**, never as claims:
+- replicated-8 single-context raw throughput;
+- inter-context NEON x2 aggregate raw throughput;
+- future canonical serial dispatchless kernels.
 
-| Step | Experimental target relative to current 512 M raw baseline |
-| --- | ---: |
-| isolated opcode-dispatch removal | ~1.15x-1.4x |
-| canonical dispatchless region kernel | ~1.4x-2.0x |
-| dispatchless + effective register pinning | ~1.5x-2.5x where the live set fits well |
-| SIMD/NEON on independent dataflow | workload-dependent; measure separately |
+### `parallel-dataflow`
 
-A particularly useful milestone is **~800 M-1,000 M raw dynamic XIR/s without SIMD** on an ALU-heavy strict-dynamic workload. Reaching it would show that interpretation overhead has been substantially removed before vectorization is added.
+256 dynamic XIR arranged as wide dependency waves. Use it to measure:
 
-These multipliers overlap and **must not be multiplied together as forecasts**. Every tier must be compared against the same strict workload and report source XIR, actual runtime operations, p50/p95/p99 latency and correctness checksum.
+- replicated-8;
+- dispatchless wave groups;
+- intra-context SIMD/NEON;
+- SIMD packing/gather/scatter overhead.
 
-### From regions to dispatchless traces
+### `mixed-emulator-trace` — required next
 
-The existing trace profiler/planner can later extend the same mechanism across multiple hot blocks. A stable path can select one guarded AOT trace kernel and side-exit to the generic executor if its assumptions fail:
+Add a representative trace containing:
 
-```text
-one trace selection
-      |
-      v
-[ block A | block B | block C ]
-      |
-      +---- expected path ----> dispatchless execution
-      |
-      +---- guard failure ----> side exit / generic XEC
-```
+- integer ALU;
+- address calculation;
+- load/store fast paths;
+- compare/conditional control flow;
+- indirect exit/trace boundary;
+- realistic live-set pressure.
 
-The end state is therefore not literally zero runtime control decisions for arbitrary guest code. It is **zero per-XIR dispatch inside covered regions/traces**, with one bounded selection at the execution-unit boundary.
+This workload is the main indicator of distance from a DBT/JIT. Pure ALU billion-XIR results alone are not sufficient to claim emulator-level parity.
 
-### SIMD follows a cleaner scalar core
+### `native-aot-reference` — required next
 
-SIMD should be layered on top of dispatchless/dataflow-aware kernels rather than used to hide interpreter overhead. The portable vector tier should map to NEON on stock iOS/iPadOS AArch64 and may later map to other host vector ISAs.
+Implement the same strict and mixed semantics directly in C++ so AppleClang can produce ordinary optimized AArch64 without XIR dispatch. Compare XEC against this ceiling using identical inputs, output checksums and percentile reporting.
 
-```text
-canonical XIR
-    |
-    v
-liveness / folding / dataflow
-    |
-    v
-dispatchless kernel selection
-    |
-    +---- scalar dependency chain
-    |
-    +---- SIMD-packable wave ---> NEON / host vector backend
-```
+## Metrics that must remain separate
 
-This ordering gives SIMD a clean baseline and makes its contribution measurable independently of dispatch removal.
+Every device report should include:
 
-## Cache hierarchy
+- source XIR count;
+- optimized fast-operation count;
+- folded/elided counts;
+- p50 / p95 / p99;
+- raw dynamic XIR/s;
+- equivalent XIR/s only when work was proven unnecessary;
+- SIMD backend and lane count;
+- number of SIMD-covered operations;
+- context count for inter-context SIMD;
+- dispatch/group count for dispatchless tiers;
+- checksum/correctness status;
+- build configuration and full XEC commit SHA.
 
-```text
-guest/frontend
-    |
-    v
-persistent XIR translation image
-    |
-    v
-validated XIR
-    |
-    v
-optimized execution plan cache
-    |  fusion + liveness + folding + live-set contract
-    v
-per-context guarded result cache
-    |  exact live-in -> live-out for pure regions
-    v
-AOT stencil / baseline CPU / accelerator tier
-```
+Never divide source XIR by elapsed time and label the result raw throughput when those XIR were folded, elided or memoized.
 
-`XECExecutionPlanCache` treats hashes only as bucket selectors and verifies canonical XIR exactly before returning a plan. `XECRegionResultCache` is deliberately per execution context and direct-mapped: the hot path contains no mutex, and a cached result is applied only after exact live-in register comparison.
+## Cache/admission policy
 
-With a 256-XIR region, 1,000 M equivalent XIR/s corresponds to a full-region memo-hit latency below 256 ns. That is a concrete device benchmark target, not an assumption.
+Exact result caching remains valuable but must be adaptive. On the Release strict benchmark the replicated memo-miss path is slower than plain replicated execution, so regions with low input locality should bypass result-cache probes entirely.
 
-## Research lineage we can adapt without JIT
+The scheduler should learn independently whether a region benefits from:
 
-XEC should reuse proven ideas but reinterpret them under the stricter rule that every host instruction is already compiled and signed before launch.
+- replicated scalar execution;
+- dispatchless wave execution;
+- intra-context SIMD;
+- inter-context SIMD batching;
+- guarded result reuse;
+- Metal/other accelerator execution.
 
-- Stefan Brunthaler, **Efficient Interpretation using Quickening** (DLS 2010): instruction specialization/quickening without requiring a JIT. DOI: https://doi.org/10.1145/1869631.1869633
-- Stefan Brunthaler, **Inline Caching Meets Quickening** (ECOOP 2010): inline-cache style specialization without dynamic translation. https://link.springer.com/chapter/10.1007/978-3-642-14107-2_20
-- Stefan Brunthaler, **Speculative Staging for Interpreter Optimization** (2013): optimized interpreter derivatives are compiled together with the interpreter and selected at runtime; this is particularly close to XEC's intended AOT-stencil model. https://arxiv.org/abs/1310.2300
-- Stefan Brunthaler, **Multi-Level Quickening: Ten Years Later**: static superinstructions and deeper purely interpretative specialization motivate multi-stage XEC quickening.
-- Haoran Xu and Fredrik Kjolstad, **Copy-and-Patch Compilation**: a library of implementation stencils demonstrates the value of prebuilt execution fragments. XEC must not copy the runtime binary patching step; it can instead select from a finite signed stencil catalog and patch only ordinary operand data. https://arxiv.org/abs/2011.13127
-- Haoran Xu and Fredrik Kjolstad, **Deegen**: bytecode specialization/quickening, register pinning, slow-path outlining and generated VM structure provide useful design targets for an AOT-only execution engine. https://arxiv.org/abs/2411.11469
-- Chris Fallin and Maxwell Bernstein, **Partial Evaluation, Whole-Program Compilation**: specializing interpreter semantics with respect to the program demonstrates that substantial interpreter overhead can be removed mechanically from a single semantic source of truth. https://arxiv.org/abs/2411.10559
+Backend policy is runtime evidence. Canonical work and stable evidence may persist; live executable state and runtime policy do not.
 
-The XEC adaptation is intentionally different from a JIT:
+## Research lineage
+
+XEC adapts established interpreter/VM ideas under the stricter constraint that every host instruction is compiled and signed before launch:
+
+- Stefan Brunthaler, **Efficient Interpretation using Quickening**;
+- Brunthaler, **Inline Caching Meets Quickening**;
+- Brunthaler, **Speculative Staging for Interpreter Optimization**;
+- Xu/Kjolstad, **Copy-and-Patch Compilation** — inspiration for prebuilt stencils only, not runtime executable patching;
+- Xu/Kjolstad, **Deegen** — generated VM structure, specialization, register pinning and slow-path separation;
+- Fallin/Bernstein, partial evaluation of interpreter semantics;
+- Ertl/Gregg, dispatch replication and branch-prediction behavior.
+
+The XEC adaptations remain data-driven:
 
 ```text
-research idea                 XEC adaptation
---------------------------    ---------------------------------------------
-quickening                    select precompiled derivative/stencil IDs
-inline caching                guarded data caches, no code rewriting
-copy-and-patch stencils       finite signed handler catalog + operand data
-register pinning              small live-in/live-out region contracts
-partial evaluation            XIR -> immutable specialized execution plans
-superinstructions             fused 4/8/16+ XIR static execution regions
-runtime recompilation         persistent plan/evidence reuse across launches
+research technique            XEC form
+--------------------------    -----------------------------------------------
+quickening                    immutable specialized execution plans
+inline caching                guarded data/result caches
+instruction replication       replicated-8 static dispatch sites
+stencils                      finite signed AOT handler/kernel catalog
+register pinning              canonical live-in/temp/live-out kernel slots
+partial evaluation            optimizer + canonical AOT specialization
+SIMD                          dataflow-proven packing / homogeneous contexts
+trace compilation             guarded precompiled trace-kernel selection
+runtime code generation       deliberately absent
 ```
 
-## Unified-memory direction
+## What "better than JIT" must mean
 
-Unified memory is an optimization capability, not an Apple-specific assumption. On hardware exposing true CPU/GPU unified memory, XEC should keep canonical state, execution metadata and accelerator-visible data resident in one allocation domain and transfer **ownership/synchronization**, not payload copies, between tiers. On discrete-memory systems the same APIs must degrade to explicit transfer-aware scheduling.
+XEC should not claim universal superiority over optimizing JIT-generated native code. The product-level goal is a better execution system on platforms where runtime executable memory is restricted or undesirable:
 
-The scheduler must therefore distinguish ordinary Metal shared-storage support from actual unified-memory hardware and include migration/synchronization cost in backend decisions.
-
-## What “better than JIT” must mean
-
-XEC should not claim universal superiority over optimizing JIT-generated native code. The stronger target is a better **end-to-end execution system** for environments where runtime executable memory is restricted or undesirable:
-
-- no JIT entitlement or helper application;
+- no JIT entitlement/helper application;
+- no `MAP_JIT`, RWX or RW->RX path;
 - no firmware-specific runtime code-generation dependency;
-- persistent XIR and optimized-plan warm starts;
-- persistent adaptive evidence and trace topology;
-- semantic work elimination and guarded result reuse;
-- CPU/accelerator selection on unified-memory hardware;
+- persistent translation/plan warm starts;
+- adaptive semantic work elimination and result reuse;
+- scalar, SIMD and accelerator tiers selected by evidence;
 - predictable installation and launch UX.
 
-If XEC can approach native/JIT steady-state performance on important emulator workloads while also removing JIT setup, warm-up and platform friction, that is the product-level win this branch is designed to test.
+The technical parity milestone is a mixed emulator trace within a small measured gap of the native-AOT/JIT reference, not an isolated synthetic XIR headline.
