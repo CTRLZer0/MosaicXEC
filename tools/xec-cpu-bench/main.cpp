@@ -14,6 +14,7 @@
 
 #include <mosaic/exec/XECExecutionPlanCache.h>
 #include <mosaic/exec/XECRegionResultCache.h>
+#include <mosaic/exec/XECReplicatedExecutor.h>
 #include <mosaic/exec/XECStaticStencil.h>
 
 namespace {
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
     }
 
     XECCPUExecutor executor;
+    XECReplicatedCPUExecutor replicatedExecutor;
     XECStaticStencilExecutor stencilExecutor;
     std::array<std::byte, 1> memory{};
 
@@ -161,6 +163,15 @@ int main(int argc, char** argv) {
         state.registers[0] = 3;
         state.registers[1] = 5;
         const auto result = executor.execute(*compiled, memory, state, program.size());
+        if (result.status != XECStatus::BudgetExhausted) std::abort();
+    });
+
+    const auto replicated = benchmark(warmups, samples, [&](size_t, bool) {
+        XECMachineState state{};
+        state.registers[0] = 3;
+        state.registers[1] = 5;
+        const auto result = replicatedExecutor.execute(
+            *compiled, memory, state, program.size());
         if (result.status != XECStatus::BudgetExhausted) std::abort();
     });
 
@@ -226,6 +237,7 @@ int main(int argc, char** argv) {
     std::cout << "fastOps=" << compiled->fastOperations.size()
               << " elided=" << compiled->elidedInstructionCount
               << " folded=" << compiled->foldedInstructionCount
+              << " replicatedWidth=" << static_cast<unsigned>(kXECReplicatedDispatchWidth)
               << " stencilWidth=" << static_cast<unsigned>(kXECStaticStencilWidth)
               << " stencilChunks=" << stencilPlan.chunks.size()
               << " stencilCoveredOps=" << stencilPlan.coveredFastOperations << '\n';
@@ -234,7 +246,8 @@ int main(int argc, char** argv) {
               << "p95 ns" << std::setw(12) << "p99 ns" << std::setw(16)
               << "M XIR/s" << '\n';
     print("dynamic-baseline", baseline, program.size());
-    print("static-stencil", staticStencil, program.size());
+    print("replicated-8", replicated, program.size());
+    print("static-stencil-3", staticStencil, program.size());
     print("stencil+memo hit eq", memoHit, program.size());
     print("stencil+memo miss", memoMissStencil, program.size());
 
