@@ -17,7 +17,10 @@ add_library(mosaicxec_core
     src/XECTranslationCache.cpp
     src/XECTranslationImage.cpp
     src/XECExecutor.cpp
+    src/XECMemoizedExecutor.cpp
     src/XECRegionOptimizer.cpp
+    src/XECExecutionPlanCache.cpp
+    src/XECRegionResultCache.cpp
     src/XECProfiler.cpp
     src/XECAdaptiveCostModel.cpp
     src/XECAdaptiveScheduler.cpp
@@ -180,4 +183,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_region_optimizer_contracts tests/region_optimizer_contracts.cpp)
     target_link_libraries(mosaicxec_region_optimizer_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_region_optimizer_contracts COMMAND mosaicxec_region_optimizer_contracts)
+
+    add_executable(mosaicxec_execution_plan_cache_contracts tests/execution_plan_cache_contracts.cpp)
+    target_link_libraries(mosaicxec_execution_plan_cache_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_execution_plan_cache_contracts COMMAND mosaicxec_execution_plan_cache_contracts)
 endif()
