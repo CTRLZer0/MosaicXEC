@@ -43,7 +43,13 @@ struct Capabilities {
     bool available = false;
     bool runtimeMetalCompilation = false;
     bool asynchronousCompilation = false;
+    /// Shared-storage resources are available to both CPU and GPU. This does
+    /// not imply the processors use the same physical memory on discrete GPUs.
     bool sharedStorage = false;
+    /// True only when the selected GPU reports a unified CPU/GPU memory model.
+    /// Schedulers may use this to avoid assuming zero-copy economics on a
+    /// discrete GPU merely because shared storage is API-accessible.
+    bool unifiedMemory = false;
     bool sharedEvents = false;
     bool batchedDispatch = false;
     bool hotBlockCompilation = false;
