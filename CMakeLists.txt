@@ -13,6 +13,7 @@ add_library(mosaicxec_core
     src/XIRDataflow.cpp
     src/XIRMemoryFootprint.cpp
     src/XECHostServices.cpp
+    src/XECTranslationCache.cpp
 )
 add_library(mosaicxec::core ALIAS mosaicxec_core)
 set_target_properties(mosaicxec_core PROPERTIES EXPORT_NAME core)
@@ -75,4 +76,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_host_services_contracts tests/host_services_contracts.cpp)
     target_link_libraries(mosaicxec_host_services_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_host_services_contracts COMMAND mosaicxec_host_services_contracts)
+
+    add_executable(mosaicxec_translation_cache_contracts tests/translation_cache_contracts.cpp)
+    target_link_libraries(mosaicxec_translation_cache_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_translation_cache_contracts COMMAND mosaicxec_translation_cache_contracts)
 endif()
