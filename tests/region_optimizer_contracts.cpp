@@ -19,9 +19,8 @@ XIRInstruction op(XIROpcode code, uint32_t dst = 0, uint32_t s0 = 0,
 
 int main() {
     // The region deliberately mixes dynamic input, an overwritten dead write,
-    // a constant expression and a Nop. All architectural registers remain live
-    // at the region boundary, so only work provably invisible at that boundary
-    // may disappear.
+    // a constant expression and a Nop. With the default live-out contract every
+    // architectural XIR register remains observable at the region boundary.
     const std::array program = {
         op(XIROpcode::MoveImmediate, 20, 0, 0, 1),
         op(XIROpcode::MoveImmediate, 20, 0, 0, 2),
@@ -97,6 +96,60 @@ int main() {
     assert(compiled.fastOperations.size() == optimizedSize);
     assert(secondStats.deadInstructionsElided == stats.deadInstructionsElided);
     assert(secondStats.constantInstructionsFolded == stats.constantInstructionsFolded);
+
+    // A frontend that owns the XIR register allocation may explicitly declare
+    // only guest-architectural live-outs. This permits temporary registers to
+    // disappear while preserving the selected architectural values exactly.
+    XECCompiledProgram narrowed;
+    assert(XECCompiler::compile(program, narrowed, diagnostic));
+    XECRegionOptimizationStats narrowedStats;
+    constexpr uint32_t architecturalMask =
+        (uint32_t{1} << 2) | (uint32_t{1} << 11) | (uint32_t{1} << 20);
+    assert(optimizeXECCompiledRegions(
+        narrowed, narrowedStats, diagnostic,
+        {.boundaryLiveRegisterMask = architecturalMask}));
+    assert(narrowed.fastOperations.size() < compiled.fastOperations.size());
+
+    XECMachineState narrowedState{};
+    narrowedState.registers[0] = 40;
+    const auto narrowedResult = executor.execute(
+        narrowed, memory, narrowedState, program.size());
+    assert(narrowedResult.status == XECStatus::BudgetExhausted);
+    assert(narrowedState.registers[2] == baselineState.registers[2]);
+    assert(narrowedState.registers[11] == baselineState.registers[11]);
+    assert(narrowedState.registers[20] == baselineState.registers[20]);
+
+    // Paper-inspired quickening/strength reduction: four dynamic-looking XIR
+    // operations can reduce to one architectural Move when constants and
+    // algebraic identities sever all temporary dependencies.
+    const std::array reducible = {
+        op(XIROpcode::MoveImmediate, 9, 0, 0, 0),
+        op(XIROpcode::Add, 2, 0, 9),       // r2 = r0 + 0 -> Move r2,r0
+        op(XIROpcode::BitXor, 3, 2, 2),    // r3 = r2 ^ r2 -> 0
+        op(XIROpcode::BitOr, 4, 3, 0),     // r4 = 0 | r0 -> Move r4,r0
+    };
+    XECCompiledProgram reduced;
+    assert(XECCompiler::compile(reducible, reduced, diagnostic));
+    assert(reduced.fusedRegionCount == 1);
+    assert(reduced.constantRegionCount == 0);
+    XECRegionOptimizationStats reducedStats;
+    assert(optimizeXECCompiledRegions(
+        reduced, reducedStats, diagnostic,
+        {.boundaryLiveRegisterMask = uint32_t{1} << 4}));
+    assert(reduced.fastOperations.size() == 1);
+    assert(reduced.fastOperations[0].opcode == static_cast<uint8_t>(XIROpcode::Move));
+    assert(reduced.fastOperations[0].destination == 4);
+    assert(reduced.fastOperations[0].source0 == 0);
+    assert(reducedStats.constantInstructionsFolded >= 3);
+    assert(reducedStats.deadInstructionsElided >= 3);
+
+    XECMachineState reducedState{};
+    reducedState.registers[0] = 0x123456789abcdef0ULL;
+    const auto reducedResult = executor.execute(
+        reduced, memory, reducedState, reducible.size());
+    assert(reducedResult.status == XECStatus::BudgetExhausted);
+    assert(reducedState.registers[4] == 0x123456789abcdef0ULL);
+    assert(reducedState.steps == reducible.size());
 
     return 0;
 }
