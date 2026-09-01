@@ -150,12 +150,15 @@ install(FILES
     DESTINATION "${MOSAICXEC_INSTALL_CMAKEDIR}")
 
 if(MOSAICXEC_BUILD_BENCHMARKS)
-    if(NOT TARGET mosaicxec_metal)
-        message(FATAL_ERROR "MOSAICXEC_BUILD_BENCHMARKS requires MOSAICXEC_BUILD_METAL")
+    add_executable(mosaicxec-cpu-bench tools/xec-cpu-bench/main.cpp)
+    target_link_libraries(mosaicxec-cpu-bench PRIVATE mosaicxec::core)
+    mosaicxec_warnings(mosaicxec-cpu-bench)
+
+    if(TARGET mosaicxec_metal)
+        add_executable(mosaicxec-bench tools/xec-bench/main.cpp)
+        target_link_libraries(mosaicxec-bench PRIVATE mosaicxec::core mosaicxec::metal)
+        mosaicxec_warnings(mosaicxec-bench)
     endif()
-    add_executable(mosaicxec-bench tools/xec-bench/main.cpp)
-    target_link_libraries(mosaicxec-bench PRIVATE mosaicxec::core mosaicxec::metal)
-    mosaicxec_warnings(mosaicxec-bench)
 endif()
 
 if(MOSAICXEC_BUILD_TESTS)
