@@ -23,6 +23,8 @@ add_library(mosaicxec_core
     src/XECRegionResultCache.cpp
     src/XECReplicatedExecutor.cpp
     src/XECWaveKernelPlan.cpp
+    src/XECCanonicalKernelPlan.cpp
+    src/XECVectorState.cpp
     src/XECVectorKernelExecutor.cpp
     src/XECStaticStencil.cpp
     src/XECProfiler.cpp
@@ -210,4 +212,8 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_vector_kernel_contracts tests/vector_kernel_contracts.cpp)
     target_link_libraries(mosaicxec_vector_kernel_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_vector_kernel_contracts COMMAND mosaicxec_vector_kernel_contracts)
+
+    add_executable(mosaicxec_canonical_kernel_plan_contracts tests/canonical_kernel_plan_contracts.cpp)
+    target_link_libraries(mosaicxec_canonical_kernel_plan_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_canonical_kernel_plan_contracts COMMAND mosaicxec_canonical_kernel_plan_contracts)
 endif()
