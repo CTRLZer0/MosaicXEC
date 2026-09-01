@@ -6,12 +6,24 @@
  */
 #include <mosaic/exec/XECRegionResultCache.h>
 
+#include <atomic>
 #include <bit>
 
 #include <mosaic/exec/XIRLiveness.h>
 
 namespace mosaic::exec {
 namespace {
+
+std::atomic<uint64_t> gNextExecutionPlanIdentity{1};
+
+[[nodiscard]] uint64_t nextExecutionPlanIdentity() noexcept {
+    uint64_t identity = gNextExecutionPlanIdentity.fetch_add(1, std::memory_order_relaxed);
+    if (identity != 0) return identity;
+    // Practically unreachable wraparound path. Never expose zero because zero
+    // explicitly means that result caching has not been prepared.
+    identity = gNextExecutionPlanIdentity.fetch_add(1, std::memory_order_relaxed);
+    return identity == 0 ? 1 : identity;
+}
 
 [[nodiscard]] uint64_t mixWord(uint64_t hash, uint64_t value) noexcept {
     value ^= value >> 30U;
@@ -46,6 +58,11 @@ bool prepareXECRegionResultCaching(XECCompiledProgram& program,
         return false;
     }
 
+    // A newly prepared semantic plan receives a fresh process-local identity.
+    // Re-running preparation intentionally invalidates entries produced under a
+    // previous live-out contract rather than trying to mutate them in place.
+    program.executionPlanIdentity = nextExecutionPlanIdentity();
+
     for (auto& region : program.regions) {
         region.resultCacheEligible = false;
         region.liveInRegisterMask = 0;
@@ -55,6 +72,7 @@ bool prepareXECRegionResultCaching(XECCompiledProgram& program,
         if (region.startPC > program.instructions.size() ||
             region.instructionCount > program.instructions.size() - region.startPC) {
             diagnostic = "result-cache region metadata is out of bounds";
+            program.executionPlanIdentity = 0;
             return false;
         }
 
@@ -71,6 +89,7 @@ bool prepareXECRegionResultCaching(XECCompiledProgram& program,
             diagnostic = liveness.diagnostic.empty()
                 ? "failed to compute pure-region live inputs for result caching"
                 : liveness.diagnostic;
+            program.executionPlanIdentity = 0;
             return false;
         }
 
