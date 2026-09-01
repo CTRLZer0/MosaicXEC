@@ -16,7 +16,6 @@
 namespace mosaic::exec {
 namespace {
 
-constexpr uint32_t kAllRegistersLive = 0xffffffffU;
 constexpr size_t kRegisterCount = 32;
 
 [[nodiscard]] bool isBinaryALU(XIROpcode opcode) noexcept {
@@ -70,6 +69,171 @@ constexpr size_t kRegisterCount = 32;
     };
 }
 
+[[nodiscard]] XIRInstruction registerMove(uint32_t destination,
+                                          uint32_t source) noexcept {
+    return {
+        .opcode = static_cast<uint32_t>(XIROpcode::Move),
+        .destination = destination,
+        .source0 = source,
+        .source1 = 0,
+        .immediate = 0,
+    };
+}
+
+void updateKnowledge(const XIRInstruction& instruction,
+                     std::array<bool, kRegisterCount>& known,
+                     std::array<uint64_t, kRegisterCount>& values) noexcept {
+    const auto opcode = static_cast<XIROpcode>(instruction.opcode);
+    switch (opcode) {
+        case XIROpcode::MoveImmediate:
+            known[instruction.destination] = true;
+            values[instruction.destination] = instruction.immediate;
+            break;
+        case XIROpcode::Move:
+            known[instruction.destination] = known[instruction.source0];
+            if (known[instruction.destination])
+                values[instruction.destination] = values[instruction.source0];
+            break;
+        case XIROpcode::Add:
+        case XIROpcode::Subtract:
+        case XIROpcode::BitAnd:
+        case XIROpcode::BitOr:
+        case XIROpcode::BitXor:
+        case XIROpcode::ShiftLeft:
+        case XIROpcode::ShiftRight:
+            known[instruction.destination] =
+                known[instruction.source0] && known[instruction.source1];
+            if (known[instruction.destination]) {
+                values[instruction.destination] = foldBinary(
+                    opcode,
+                    values[instruction.source0],
+                    values[instruction.source1]);
+            }
+            break;
+        case XIROpcode::Nop:
+        case XIROpcode::Load64:
+        case XIROpcode::Store64:
+        case XIROpcode::CompareEqual:
+        case XIROpcode::BranchIf:
+        case XIROpcode::Halt:
+            break;
+    }
+}
+
+[[nodiscard]] bool specializeBinary(
+    const XIRInstruction& instruction,
+    const std::array<bool, kRegisterCount>& known,
+    const std::array<uint64_t, kRegisterCount>& values,
+    XIRInstruction& specialized) noexcept {
+    const auto opcode = static_cast<XIROpcode>(instruction.opcode);
+    const bool lhsKnown = known[instruction.source0];
+    const bool rhsKnown = known[instruction.source1];
+
+    if (lhsKnown && rhsKnown) {
+        specialized = constantMove(
+            instruction.destination,
+            foldBinary(opcode,
+                       values[instruction.source0],
+                       values[instruction.source1]));
+        return true;
+    }
+
+    if (instruction.source0 == instruction.source1) {
+        switch (opcode) {
+            case XIROpcode::Subtract:
+            case XIROpcode::BitXor:
+                specialized = constantMove(instruction.destination, 0);
+                return true;
+            case XIROpcode::BitAnd:
+            case XIROpcode::BitOr:
+                specialized = registerMove(
+                    instruction.destination, instruction.source0);
+                return true;
+            default:
+                break;
+        }
+    }
+
+    if (lhsKnown) {
+        const uint64_t lhs = values[instruction.source0];
+        switch (opcode) {
+            case XIROpcode::Add:
+            case XIROpcode::BitOr:
+            case XIROpcode::BitXor:
+                if (lhs == 0) {
+                    specialized = registerMove(
+                        instruction.destination, instruction.source1);
+                    return true;
+                }
+                break;
+            case XIROpcode::BitAnd:
+                if (lhs == 0) {
+                    specialized = constantMove(instruction.destination, 0);
+                    return true;
+                }
+                if (lhs == std::numeric_limits<uint64_t>::max()) {
+                    specialized = registerMove(
+                        instruction.destination, instruction.source1);
+                    return true;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (rhsKnown) {
+        const uint64_t rhs = values[instruction.source1];
+        switch (opcode) {
+            case XIROpcode::Add:
+            case XIROpcode::Subtract:
+            case XIROpcode::BitOr:
+            case XIROpcode::BitXor:
+                if (rhs == 0) {
+                    specialized = registerMove(
+                        instruction.destination, instruction.source0);
+                    return true;
+                }
+                break;
+            case XIROpcode::BitAnd:
+                if (rhs == 0) {
+                    specialized = constantMove(instruction.destination, 0);
+                    return true;
+                }
+                if (rhs == std::numeric_limits<uint64_t>::max()) {
+                    specialized = registerMove(
+                        instruction.destination, instruction.source0);
+                    return true;
+                }
+                break;
+            case XIROpcode::ShiftLeft:
+            case XIROpcode::ShiftRight:
+                if ((rhs & 63U) == 0) {
+                    specialized = registerMove(
+                        instruction.destination, instruction.source0);
+                    return true;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (opcode == XIROpcode::BitOr) {
+        if ((lhsKnown && values[instruction.source0] ==
+                         std::numeric_limits<uint64_t>::max()) ||
+            (rhsKnown && values[instruction.source1] ==
+                         std::numeric_limits<uint64_t>::max())) {
+            specialized = constantMove(
+                instruction.destination,
+                std::numeric_limits<uint64_t>::max());
+            return true;
+        }
+    }
+
+    return false;
+}
+
 [[nodiscard]] bool specializeConstants(
     std::span<const XIRInstruction> source,
     std::vector<XIRInstruction>& specialized,
@@ -85,22 +249,15 @@ constexpr size_t kRegisterCount = 32;
 
         switch (opcode) {
             case XIROpcode::Nop:
-                break;
-
             case XIROpcode::MoveImmediate:
-                known[instruction.destination] = true;
-                values[instruction.destination] = instruction.immediate;
                 break;
 
             case XIROpcode::Move:
                 if (known[instruction.source0]) {
-                    known[instruction.destination] = true;
-                    values[instruction.destination] = values[instruction.source0];
                     specialized[index] = constantMove(
-                        instruction.destination, values[instruction.destination]);
+                        instruction.destination,
+                        values[instruction.source0]);
                     ++foldedCount;
-                } else {
-                    known[instruction.destination] = false;
                 }
                 break;
 
@@ -110,20 +267,14 @@ constexpr size_t kRegisterCount = 32;
             case XIROpcode::BitOr:
             case XIROpcode::BitXor:
             case XIROpcode::ShiftLeft:
-            case XIROpcode::ShiftRight:
-                if (known[instruction.source0] && known[instruction.source1]) {
-                    known[instruction.destination] = true;
-                    values[instruction.destination] = foldBinary(
-                        opcode,
-                        values[instruction.source0],
-                        values[instruction.source1]);
-                    specialized[index] = constantMove(
-                        instruction.destination, values[instruction.destination]);
+            case XIROpcode::ShiftRight: {
+                XIRInstruction reduced;
+                if (specializeBinary(instruction, known, values, reduced)) {
+                    specialized[index] = reduced;
                     ++foldedCount;
-                } else {
-                    known[instruction.destination] = false;
                 }
                 break;
+            }
 
             case XIROpcode::Load64:
             case XIROpcode::Store64:
@@ -132,6 +283,8 @@ constexpr size_t kRegisterCount = 32;
             case XIROpcode::Halt:
                 return false;
         }
+
+        updateKnowledge(specialized[index], known, values);
     }
     return true;
 }
@@ -140,7 +293,8 @@ constexpr size_t kRegisterCount = 32;
 
 bool optimizeXECCompiledRegions(XECCompiledProgram& program,
                                 XECRegionOptimizationStats& stats,
-                                std::string& diagnostic) {
+                                std::string& diagnostic,
+                                XECRegionOptimizationOptions options) {
     stats = {};
     diagnostic.clear();
 
@@ -184,12 +338,12 @@ bool optimizeXECCompiledRegions(XECCompiledProgram& program,
             }
 
             // Run the existing liveness engine *after* specialization. Constant
-            // folding can sever dependencies and expose additional dead writes;
-            // a one-pass DCE on the original region would miss those producers.
+            // and algebraic folding can sever dependencies and expose additional
+            // dead writes that a pass over the original XIR cannot see.
             const auto liveness = buildXIRLivenessPlan(
                 specialized,
                 {
-                    .liveOutRegisterMask = kAllRegistersLive,
+                    .liveOutRegisterMask = options.boundaryLiveRegisterMask,
                     .predicateLiveOut = false,
                     .preservePreciseObservationState = false,
                 });
