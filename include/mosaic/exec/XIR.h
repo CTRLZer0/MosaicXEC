@@ -1,0 +1,96 @@
+/*
+ * MosaicXEC — XEC Intermediate Representation
+ * Copyright (C) 2026 Mosaic contributors.
+ * License: GNU Affero General Public License v3.0
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: stable, fixed-width execution ABI shared by MosaicXEC frontends and
+ * CPU/accelerator execution tiers. XIR is data and is never mapped as CPU
+ * executable memory.
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <type_traits>
+
+namespace mosaic::exec {
+
+enum class XIROpcode : uint32_t {
+    Nop = 0,
+    MoveImmediate,
+    Move,
+    Add,
+    Subtract,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    Load64,
+    Store64,
+    CompareEqual,
+    BranchIf,
+    Halt,
+};
+
+struct XIRInstruction {
+    uint32_t opcode = 0;
+    uint32_t destination = 0;
+    uint32_t source0 = 0;
+    uint32_t source1 = 0;
+    uint64_t immediate = 0;
+
+    [[nodiscard]] bool operator==(const XIRInstruction&) const noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<XIRInstruction>);
+static_assert(std::is_standard_layout_v<XIRInstruction>);
+static_assert(sizeof(XIRInstruction) == 24, "XIR instruction ABI changed");
+static_assert(alignof(XIRInstruction) == 8, "XIR instruction alignment changed");
+
+enum class XECStatus : uint32_t {
+    Running = 0,
+    Halted,
+    BudgetExhausted,
+    InvalidOpcode,
+    InvalidRegister,
+    InvalidMemoryAccess,
+    InvalidBranchTarget,
+    BackendUnavailable,
+    BackendFailure,
+};
+
+struct XECMachineState {
+    uint64_t registers[32] = {};
+    uint64_t programCounter = 0;
+    uint64_t steps = 0;
+    uint32_t predicate = 0;
+    uint32_t status = static_cast<uint32_t>(XECStatus::Running);
+};
+
+static_assert(std::is_trivially_copyable_v<XECMachineState>);
+static_assert(std::is_standard_layout_v<XECMachineState>);
+static_assert(sizeof(XECMachineState) == 280, "XEC machine-state ABI changed");
+static_assert(alignof(XECMachineState) == 8, "XEC machine-state alignment changed");
+
+struct XECExecutionRequest {
+    std::span<const XIRInstruction> program;
+    std::span<std::byte> memory;
+    XECMachineState* state = nullptr;
+    uint64_t instructionBudget = 100'000;
+};
+
+struct XECExecutionResult {
+    XECStatus status = XECStatus::BackendUnavailable;
+    uint64_t steps = 0;
+    std::string diagnostic;
+
+    [[nodiscard]] bool completed() const noexcept {
+        return status == XECStatus::Halted;
+    }
+};
+
+}  // namespace mosaic::exec
