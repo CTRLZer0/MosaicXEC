@@ -14,6 +14,7 @@
 #include <span>
 
 #include <mosaic/exec/XECVectorBackend.h>
+#include <mosaic/exec/XECVectorState.h>
 #include <mosaic/exec/XECWaveKernelPlan.h>
 
 namespace mosaic::exec {
@@ -23,6 +24,16 @@ struct XECPairedExecutionResult {
     XECExecutionResult second;
     XECVectorBackend backend = XECVectorBackend::Scalar;
     uint64_t vectorizedInstructionsPerContext = 0;
+
+    [[nodiscard]] bool usedVectorBackend() const noexcept {
+        return backend != XECVectorBackend::Scalar;
+    }
+};
+
+struct XECPackedExecutionResult {
+    XECVectorBackend backend = XECVectorBackend::Scalar;
+    uint64_t vectorizedInstructionsPerContext = 0;
+    XECStatus status = XECStatus::BackendUnavailable;
 
     [[nodiscard]] bool usedVectorBackend() const noexcept {
         return backend != XECVectorBackend::Scalar;
@@ -41,14 +52,23 @@ public:
         XECMachineState& state,
         uint64_t instructionBudget) const;
 
-    /// Executes two homogeneous contexts as the two uint64 lanes of a 128-bit
-    /// host vector. This path is especially useful for serial guest dependency
-    /// chains where intra-context SIMD has no legal parallel wave.
+    /// Convenience API that packs/unpacks two ordinary machine states around a
+    /// vector execution. Schedulers should prefer executePackedPair() when the
+    /// same contexts remain homogeneous across multiple regions.
     [[nodiscard]] XECPairedExecutionResult executePair(
         const XECCompiledProgram& program,
         std::span<std::byte> memory,
         XECMachineState& first,
         XECMachineState& second,
+        uint64_t instructionBudget) const;
+
+    /// Hot-path pair execution over a persistent architecture-neutral SoA state.
+    /// No per-call AoS->lane construction is required: each register pair is one
+    /// naturally aligned 128-bit load/store on NEON hosts.
+    [[nodiscard]] XECPackedExecutionResult executePackedPair(
+        const XECCompiledProgram& program,
+        std::span<std::byte> memory,
+        XECVectorMachineState2& state,
         uint64_t instructionBudget) const;
 };
 
