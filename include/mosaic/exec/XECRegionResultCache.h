@@ -20,6 +20,8 @@
 
 namespace mosaic::exec {
 
+inline constexpr uint8_t kXECRegionResultCacheMaximumRegisters = 8;
+
 /// Computes the exact register live-in set needed to reproduce each optimized
 /// pure region under the embedding's architectural live-out contract. This is a
 /// compile/control-plane operation and never runs in the execution hot path.
@@ -31,8 +33,8 @@ namespace mosaic::exec {
 struct XECRegionResultCacheConfig {
     size_t capacity = 256;
     uint32_t minimumRegionInstructions = 8;
-    uint8_t maximumLiveInRegisters = 8;
-    uint8_t maximumLiveOutRegisters = 8;
+    uint8_t maximumLiveInRegisters = kXECRegionResultCacheMaximumRegisters;
+    uint8_t maximumLiveOutRegisters = kXECRegionResultCacheMaximumRegisters;
 };
 
 struct XECRegionResultCacheSnapshot {
@@ -72,21 +74,32 @@ public:
     [[nodiscard]] XECRegionResultCacheSnapshot snapshot() const noexcept;
 
 private:
+    struct InputProbe {
+        uint64_t fingerprint = 0;
+        uint8_t count = 0;
+        std::array<uint8_t, kXECRegionResultCacheMaximumRegisters> indices{};
+        std::array<uint64_t, kXECRegionResultCacheMaximumRegisters> values{};
+    };
+
     struct Entry {
         uint64_t planIdentity = 0;
         uint64_t inputFingerprint = 0;
         uint32_t regionToken = 0;
         uint32_t liveInMask = 0;
         uint32_t liveOutMask = 0;
-        std::array<uint64_t, 32> input{};
-        std::array<uint64_t, 32> output{};
+        uint8_t inputCount = 0;
+        uint8_t outputCount = 0;
+        std::array<uint8_t, kXECRegionResultCacheMaximumRegisters> inputIndices{};
+        std::array<uint8_t, kXECRegionResultCacheMaximumRegisters> outputIndices{};
+        std::array<uint64_t, kXECRegionResultCacheMaximumRegisters> inputValues{};
+        std::array<uint64_t, kXECRegionResultCacheMaximumRegisters> outputValues{};
         bool valid = false;
     };
 
-    [[nodiscard]] uint64_t fingerprint(uint64_t planIdentity,
-                                       uint32_t regionToken,
-                                       uint32_t liveInMask,
-                                       const XECMachineState& state) const noexcept;
+    [[nodiscard]] InputProbe makeInputProbe(uint64_t planIdentity,
+                                            uint32_t regionToken,
+                                            uint32_t liveInMask,
+                                            const XECMachineState& state) const noexcept;
     [[nodiscard]] size_t slotFor(uint64_t fingerprint) const noexcept;
 
     XECRegionResultCacheConfig config_{};
