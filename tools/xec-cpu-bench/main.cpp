@@ -14,12 +14,13 @@
 
 #include <mosaic/exec/XECExecutionPlanCache.h>
 #include <mosaic/exec/XECRegionResultCache.h>
+#include <mosaic/exec/XECStaticStencil.h>
 
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace mosaic::exec;
 
-struct Distribution { double p50 = 0; double p95 = 0; double p99 = 0; };
+struct Distribution { double p50 = 0, p95 = 0, p99 = 0; };
 
 XIRInstruction op(XIROpcode code, uint32_t d = 0, uint32_t a = 0,
                   uint32_t b = 0, uint64_t imm = 0) {
@@ -60,7 +61,7 @@ void print(const char* label, const Distribution& timing,
     const double millionPerSecond = timing.p50 == 0.0
         ? 0.0
         : static_cast<double>(equivalentInstructions) * 1000.0 / timing.p50;
-    std::cout << std::left << std::setw(20) << label
+    std::cout << std::left << std::setw(22) << label
               << std::right << std::setw(12) << std::fixed << std::setprecision(1)
               << timing.p50 << std::setw(12) << timing.p95 << std::setw(12)
               << timing.p99 << std::setw(16) << std::setprecision(1)
@@ -138,7 +139,21 @@ int main(int argc, char** argv) {
         return 3;
     }
 
+    XECStaticStencilPlan stencilPlan;
+    const auto stencilPlanStart = Clock::now();
+    if (!buildXECStaticStencilPlan(*compiled, stencilPlan, diagnostic)) {
+        std::cerr << diagnostic << '\n';
+        return 4;
+    }
+    const uint64_t stencilPlanNs = elapsed(stencilPlanStart, Clock::now());
+    if (stencilPlan.regions.size() != 1 || !stencilPlan.regions[0].enabled ||
+        stencilPlan.coveredXIRInstructions != program.size()) {
+        std::cerr << "dynamic benchmark was not fully covered by static ALU stencils\n";
+        return 5;
+    }
+
     XECCPUExecutor executor;
+    XECStaticStencilExecutor stencilExecutor;
     std::array<std::byte, 1> memory{};
 
     const auto baseline = benchmark(warmups, samples, [&](size_t, bool) {
@@ -149,28 +164,37 @@ int main(int argc, char** argv) {
         if (result.status != XECStatus::BudgetExhausted) std::abort();
     });
 
+    const auto staticStencil = benchmark(warmups, samples, [&](size_t, bool) {
+        XECMachineState state{};
+        state.registers[0] = 3;
+        state.registers[1] = 5;
+        const auto result = stencilExecutor.execute(
+            *compiled, stencilPlan, memory, state, program.size());
+        if (result.status != XECStatus::BudgetExhausted) std::abort();
+    });
+
     XECRegionResultCache hotResults({
         .capacity = 64,
         .minimumRegionInstructions = 8,
         .maximumLiveInRegisters = 2,
         .maximumLiveOutRegisters = 2,
     });
-    // Explicitly seed one execution so timed memo-hit samples never include the
-    // compulsory first miss.
+    // Seed through the stencil path. Timed memo-hit samples then measure only
+    // exact guard/fingerprint + live-out application + region bookkeeping.
     {
         XECMachineState seed{};
         seed.registers[0] = 3;
         seed.registers[1] = 5;
-        const auto result = executor.executeWithResultCache(
-            *compiled, memory, seed, program.size(), hotResults);
+        const auto result = stencilExecutor.execute(
+            *compiled, stencilPlan, memory, seed, program.size(), &hotResults);
         if (result.status != XECStatus::BudgetExhausted) std::abort();
     }
     const auto memoHit = benchmark(warmups, samples, [&](size_t, bool) {
         XECMachineState state{};
         state.registers[0] = 3;
         state.registers[1] = 5;
-        const auto result = executor.executeWithResultCache(
-            *compiled, memory, state, program.size(), hotResults);
+        const auto result = stencilExecutor.execute(
+            *compiled, stencilPlan, memory, state, program.size(), &hotResults);
         if (result.status != XECStatus::BudgetExhausted) std::abort();
     });
 
@@ -180,31 +204,35 @@ int main(int argc, char** argv) {
         .maximumLiveInRegisters = 2,
         .maximumLiveOutRegisters = 2,
     });
-    const auto memoMiss = benchmark(warmups, samples, [&](size_t iteration, bool) {
+    const auto memoMissStencil = benchmark(warmups, samples, [&](size_t iteration, bool) {
         XECMachineState state{};
         // Unique live-in pairs force exact misses rather than relying on hash
         // collisions or cache flushing to simulate a miss path.
         state.registers[0] = 3 + iteration;
         state.registers[1] = 5 + iteration * 17U;
-        const auto result = executor.executeWithResultCache(
-            *compiled, memory, state, program.size(), missResults);
+        const auto result = stencilExecutor.execute(
+            *compiled, stencilPlan, memory, state, program.size(), &missResults);
         if (result.status != XECStatus::BudgetExhausted) std::abort();
     });
 
     std::cout << "MosaicXEC CPU benchmark (dynamic dependent chain, "
               << program.size() << " XIR)\n";
     std::cout << "plan cold=" << coldPlanNs << " ns warm=" << warmPlanNs
-              << " ns cache=" << (cacheHit ? "hit" : "miss") << '\n';
+              << " ns stencil-plan=" << stencilPlanNs << " ns\n";
     std::cout << "fastOps=" << compiled->fastOperations.size()
               << " elided=" << compiled->elidedInstructionCount
-              << " folded=" << compiled->foldedInstructionCount << '\n';
-    std::cout << std::left << std::setw(20) << "tier"
+              << " folded=" << compiled->foldedInstructionCount
+              << " stencilWidth=" << static_cast<unsigned>(kXECStaticStencilWidth)
+              << " stencilChunks=" << stencilPlan.chunks.size()
+              << " stencilCoveredOps=" << stencilPlan.coveredFastOperations << '\n';
+    std::cout << std::left << std::setw(22) << "tier"
               << std::right << std::setw(12) << "p50 ns" << std::setw(12)
               << "p95 ns" << std::setw(12) << "p99 ns" << std::setw(16)
               << "M XIR/s" << '\n';
     print("dynamic-baseline", baseline, program.size());
-    print("memo-hit equiv", memoHit, program.size());
-    print("memo-miss", memoMiss, program.size());
+    print("static-stencil", staticStencil, program.size());
+    print("stencil+memo hit eq", memoHit, program.size());
+    print("stencil+memo miss", memoMissStencil, program.size());
 
     const auto hotStats = hotResults.snapshot();
     const auto missStats = missResults.snapshot();
