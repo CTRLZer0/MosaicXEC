@@ -103,38 +103,45 @@ bool XECExecutionPlanCache::getOrCompile(
     const size_t candidateFastOperations = immutable->fastOperations.size();
 
     std::unique_lock lock(mutex_);
-    auto& bucket = buckets_[key];
-    for (const auto& entry : bucket) {
-        if (entry.boundaryLiveRegisterMask != options.boundaryLiveRegisterMask ||
-            !entry.plan || !sameXIR(entry.plan->instructions, source))
-            continue;
-        plan = entry.plan;
-        cacheHit = true;
-        hits_.fetch_add(1, std::memory_order_relaxed);
+    const auto existingBucket = buckets_.find(key);
+    if (existingBucket != buckets_.end()) {
+        for (const auto& entry : existingBucket->second) {
+            if (entry.boundaryLiveRegisterMask != options.boundaryLiveRegisterMask ||
+                !entry.plan || !sameXIR(entry.plan->instructions, source))
+                continue;
+            plan = entry.plan;
+            cacheHit = true;
+            hits_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+
+    // Capacity is a cache policy, not an execution requirement. A valid newly
+    // compiled plan always remains usable even when this cache cannot retain it.
+    const bool planCapacity = planCount_ >= limits_.maxPlans;
+    const bool instructionCapacity =
+        candidateInstructions > limits_.maxInstructions - instructionCount_;
+    const bool operationCapacity =
+        candidateFastOperations > limits_.maxFastOperations - fastOperationCount_;
+    if (planCapacity || instructionCapacity || operationCapacity) {
+        plan = std::move(immutable);
+        bypasses_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
-    if (planCount_ >= limits_.maxPlans) {
-        diagnostic = "execution plan cache plan capacity reached";
-        return false;
-    }
-    if (candidateInstructions > limits_.maxInstructions - instructionCount_) {
-        diagnostic = "execution plan cache instruction capacity reached";
-        return false;
-    }
-    if (candidateFastOperations > limits_.maxFastOperations - fastOperationCount_) {
-        diagnostic = "execution plan cache fast-operation capacity reached";
-        return false;
-    }
-
     try {
-        bucket.push_back({
+        auto [bucketIt, insertedBucket] = buckets_.try_emplace(key);
+        (void)insertedBucket;
+        bucketIt->second.push_back({
             .boundaryLiveRegisterMask = options.boundaryLiveRegisterMask,
             .plan = immutable,
         });
     } catch (const std::exception&) {
-        diagnostic = "failed to insert immutable XEC execution plan";
-        return false;
+        // Cache metadata allocation failure is likewise non-fatal: the caller
+        // still receives the fully prepared immutable plan.
+        plan = std::move(immutable);
+        bypasses_.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     ++planCount_;
@@ -152,6 +159,7 @@ void XECExecutionPlanCache::clear() {
     fastOperationCount_ = 0;
     hits_.store(0, std::memory_order_relaxed);
     misses_.store(0, std::memory_order_relaxed);
+    bypasses_.store(0, std::memory_order_relaxed);
 }
 
 XECExecutionPlanCacheSnapshot XECExecutionPlanCache::snapshot() const {
@@ -162,6 +170,7 @@ XECExecutionPlanCacheSnapshot XECExecutionPlanCache::snapshot() const {
         .fastOperationCount = fastOperationCount_,
         .hits = hits_.load(std::memory_order_relaxed),
         .misses = misses_.load(std::memory_order_relaxed),
+        .bypasses = bypasses_.load(std::memory_order_relaxed),
     };
 }
 
