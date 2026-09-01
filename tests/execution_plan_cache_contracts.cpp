@@ -65,6 +65,27 @@ int main() {
     assert(conservative != first);
     assert(conservative->executionPlanIdentity != first->executionPlanIdentity);
 
+    // Result-cache dependencies are derived from the *optimized* operation
+    // stream. Canonical XIR says r5 is read by r3 = r5 ^ r5, but quickening
+    // proves r3=0 and r4=0|r0, so the cached result really depends only on r0.
+    const std::array severedDependency = {
+        op(XIROpcode::MoveImmediate, 9, 0, 0, 0),
+        op(XIROpcode::BitXor, 3, 5, 5),
+        op(XIROpcode::BitOr, 4, 3, 0),
+        op(XIROpcode::Add, 6, 4, 9),
+    };
+    std::shared_ptr<const XECCompiledProgram> severedPlan;
+    assert(plans.getOrCompile(
+        severedDependency, severedPlan, hit, diagnostic,
+        {.boundaryLiveRegisterMask = uint32_t{1} << 6}));
+    assert(!hit);
+    assert(severedPlan->fastOperations.size() == 1);
+    assert(severedPlan->fastOperations[0].opcode == static_cast<uint8_t>(XIROpcode::Move));
+    assert(severedPlan->fastOperations[0].destination == 6);
+    assert(severedPlan->fastOperations[0].source0 == 0);
+    assert(severedPlan->regions[0].liveInRegisterMask == (uint32_t{1} << 0));
+    assert((severedPlan->regions[0].liveInRegisterMask & (uint32_t{1} << 5)) == 0);
+
     XECCPUExecutor executor;
     XECRegionResultCache results({
         .capacity = 16,
