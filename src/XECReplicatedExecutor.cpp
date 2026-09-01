@@ -94,8 +94,10 @@ void executeReplicatedRegion(const XECCompiledProgram& program,
 
     // Tail dispatch is outside the steady-state eight-wide loop and is bounded
     // to at most seven operations.
-    while (remaining-- != 0)
+    while (remaining != 0) {
         XEC_REPLICATED_DISPATCH(*operation++, registers);
+        --remaining;
+    }
 
     state.programCounter = static_cast<uint64_t>(region.startPC) +
                            region.instructionCount;
