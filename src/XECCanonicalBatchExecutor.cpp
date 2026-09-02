@@ -1,0 +1,267 @@
+/*
+ * MosaicXEC — canonical multi-vector AOT execution
+ * Copyright (C) 2026 Mosaic contributors.
+ * License: GNU Affero General Public License v3.0
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: executes homogeneous canonical contexts in persistent SoA batches.
+ * Adjacent contexts occupy one 128-bit vector; multiple vectors are interleaved
+ * instruction-by-instruction to expose independent host ILP. No runtime host
+ * code generation or executable-memory transition is used.
+ */
+#include <mosaic/exec/XECCanonicalAOTExecutor.h>
+
+#include <array>
+#include <cstddef>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define MOSAICXEC_CANONICAL_BATCH_HAS_NEON128 1
+#else
+#define MOSAICXEC_CANONICAL_BATCH_HAS_NEON128 0
+#endif
+
+namespace mosaic::exec {
+namespace {
+
+[[nodiscard]] bool batchPlansMatch(const XECCompiledProgram& program,
+                                   const XECCanonicalKernelPlan& canonical,
+                                   const XECCanonicalAOTPlan& plan) noexcept {
+    if (canonical.regions.size() != program.regions.size() ||
+        plan.regions.size() != program.regions.size())
+        return false;
+    if (canonical.executionPlanIdentity != 0 && program.executionPlanIdentity != 0 &&
+        canonical.executionPlanIdentity != program.executionPlanIdentity)
+        return false;
+    if (plan.executionPlanIdentity != 0 && program.executionPlanIdentity != 0 &&
+        plan.executionPlanIdentity != program.executionPlanIdentity)
+        return false;
+    return true;
+}
+
+void batchLaneToScalar(const XECVectorBatchState& source,
+                       uint32_t lane,
+                       XECMachineState& destination) noexcept {
+    destination = {};
+    for (uint32_t reg = 0; reg < 32; ++reg)
+        destination.registers[reg] = source.registers[reg][lane];
+    destination.programCounter = source.programCounter[lane];
+    destination.steps = source.steps[lane];
+    destination.predicate = source.predicate[lane];
+    destination.status = source.status[lane];
+}
+
+void scalarToBatchLane(const XECMachineState& source,
+                       uint32_t lane,
+                       XECVectorBatchState& destination) noexcept {
+    for (uint32_t reg = 0; reg < 32; ++reg)
+        destination.registers[reg][lane] = source.registers[reg];
+    destination.programCounter[lane] = source.programCounter;
+    destination.steps[lane] = source.steps;
+    destination.predicate[lane] = source.predicate;
+    destination.status[lane] = source.status;
+}
+
+#if MOSAICXEC_CANONICAL_BATCH_HAS_NEON128
+template <size_t VectorCount>
+inline void executeRecurrence8Batch(
+    std::array<uint64x2_t, VectorCount>& s0,
+    std::array<uint64x2_t, VectorCount>& s1,
+    uint32_t repetitions) noexcept {
+    static_assert(VectorCount >= 1 && VectorCount <= kXECVectorBatchMaxVectors64x2);
+    const uint64x2_t shiftMask = vdupq_n_u64(63U);
+    std::array<uint64x2_t, VectorCount> sum{};
+    std::array<uint64x2_t, VectorCount> temp{};
+
+    for (uint32_t iteration = 0; iteration < repetitions; ++iteration) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            sum[vector] = vaddq_u64(s0[vector], s1[vector]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            temp[vector] = veorq_u64(sum[vector], s1[vector]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector) {
+            const uint64x2_t shift = vandq_u64(s1[vector], shiftMask);
+            temp[vector] = vshlq_u64(temp[vector], vreinterpretq_s64_u64(shift));
+        }
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            temp[vector] = vorrq_u64(temp[vector], sum[vector]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            temp[vector] = vsubq_u64(temp[vector], s1[vector]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            temp[vector] = vandq_u64(temp[vector], s0[vector]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            s0[vector] = vaddq_u64(temp[vector], sum[vector]);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t vector = 0; vector < VectorCount; ++vector)
+            s1[vector] = veorq_u64(s1[vector], s0[vector]);
+    }
+}
+
+template <size_t VectorCount>
+void executeBatchRegion(const XECCanonicalKernelRegion& canonicalRegion,
+                        const XECCanonicalAOTRegion& planned,
+                        const XECCompiledRegion& region,
+                        XECVectorBatchState& state) noexcept {
+    const uint8_t r0 = canonicalRegion.slotToRegister[0];
+    const uint8_t r1 = canonicalRegion.slotToRegister[1];
+    std::array<uint64x2_t, VectorCount> s0{};
+    std::array<uint64x2_t, VectorCount> s1{};
+
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (size_t vector = 0; vector < VectorCount; ++vector) {
+        const size_t lane = vector * 2U;
+        s0[vector] = vld1q_u64(&state.registers[r0][lane]);
+        s1[vector] = vld1q_u64(&state.registers[r1][lane]);
+    }
+
+    executeRecurrence8Batch(s0, s1, planned.repetitionCount);
+
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (size_t vector = 0; vector < VectorCount; ++vector) {
+        const size_t lane = vector * 2U;
+        vst1q_u64(&state.registers[r0][lane], s0[vector]);
+        vst1q_u64(&state.registers[r1][lane], s1[vector]);
+    }
+
+    const uint64_t nextPC = static_cast<uint64_t>(region.startPC) + region.instructionCount;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (size_t lane = 0; lane < VectorCount * 2U; ++lane) {
+        state.programCounter[lane] = nextPC;
+        state.steps[lane] += region.instructionCount;
+    }
+}
+#endif
+
+}  // namespace
+
+XECCanonicalAOTBatchResult XECCanonicalAOTCPUExecutor::executePackedBatch(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    std::span<std::byte> memory,
+    XECVectorBatchState& state,
+    uint64_t instructionBudget) const {
+    XECCanonicalAOTBatchResult result;
+    result.contextCount = state.contextCount;
+    result.vectorCount = state.validContextCount() ? state.contextCount / 2U : 0U;
+    for (auto& status : result.status)
+        status = XECStatus::BackendUnavailable;
+
+    const auto scalarFallback = [&](uint64_t budget) {
+        const uint32_t count = state.contextCount <= kXECVectorBatchMaxContexts
+            ? state.contextCount : 0U;
+        for (uint32_t lane = 0; lane < count; ++lane) {
+            XECMachineState scalar{};
+            batchLaneToScalar(state, lane, scalar);
+            const auto scalarResult = execute(
+                program, canonical, plan, memory, scalar, budget);
+            scalarToBatchLane(scalar, lane, state);
+            result.status[lane] = scalarResult.status;
+        }
+        result.backend = XECVectorBackend::Scalar;
+        result.vectorCount = 0;
+    };
+
+#if !MOSAICXEC_CANONICAL_BATCH_HAS_NEON128
+    scalarFallback(instructionBudget);
+    return result;
+#else
+    if (!batchPlansMatch(program, canonical, plan) || program.empty() ||
+        program.regionByPC.size() != program.instructions.size() ||
+        !state.validContextCount() || !state.lockstep() ||
+        state.status[0] != static_cast<uint32_t>(XECStatus::Running)) {
+        scalarFallback(instructionBudget);
+        return result;
+    }
+
+    uint64_t consumed = 0;
+    while (consumed < instructionBudget && state.lockstep() &&
+           state.status[0] == static_cast<uint32_t>(XECStatus::Running)) {
+        if (state.programCounter[0] >= program.instructions.size())
+            break;
+        const size_t pc = static_cast<size_t>(state.programCounter[0]);
+        const uint32_t token = program.regionByPC[pc];
+        if (token == 0 || token > program.regions.size())
+            break;
+        const uint32_t regionIndex = token - 1U;
+        const auto& region = program.regions[regionIndex];
+        const auto& canonicalRegion = canonical.regions[regionIndex];
+        const auto& planned = plan.regions[regionIndex];
+        const uint64_t remaining = instructionBudget - consumed;
+        if (!planned.enabled || planned.kind != XECCanonicalAOTKernelKind::Recurrence8 ||
+            region.startPC != pc || remaining < region.instructionCount)
+            break;
+
+        switch (state.contextCount / 2U) {
+            case 1: executeBatchRegion<1>(canonicalRegion, planned, region, state); break;
+            case 2: executeBatchRegion<2>(canonicalRegion, planned, region, state); break;
+            case 3: executeBatchRegion<3>(canonicalRegion, planned, region, state); break;
+            case 4: executeBatchRegion<4>(canonicalRegion, planned, region, state); break;
+            default:
+                scalarFallback(remaining);
+                return result;
+        }
+        consumed += region.instructionCount;
+        result.kernelCoveredInstructionsPerContext += region.instructionCount;
+    }
+
+    if (consumed != instructionBudget) {
+        const uint64_t remaining = instructionBudget - consumed;
+        const uint32_t savedVectorCount = result.vectorCount;
+        for (uint32_t lane = 0; lane < state.contextCount; ++lane) {
+            XECMachineState scalar{};
+            batchLaneToScalar(state, lane, scalar);
+            const auto scalarResult = execute(
+                program, canonical, plan, memory, scalar, remaining);
+            scalarToBatchLane(scalar, lane, state);
+            result.status[lane] = scalarResult.status;
+        }
+        if (result.kernelCoveredInstructionsPerContext != 0) {
+            result.backend = XECVectorBackend::NEON128;
+            result.vectorCount = savedVectorCount;
+        } else {
+            result.backend = XECVectorBackend::Scalar;
+            result.vectorCount = 0;
+        }
+        return result;
+    }
+
+    result.backend = XECVectorBackend::NEON128;
+    for (uint32_t lane = 0; lane < state.contextCount; ++lane) {
+        if (state.status[lane] == static_cast<uint32_t>(XECStatus::Running))
+            state.status[lane] = static_cast<uint32_t>(XECStatus::BudgetExhausted);
+        result.status[lane] = static_cast<XECStatus>(state.status[lane]);
+    }
+    return result;
+#endif
+}
+
+}  // namespace mosaic::exec
