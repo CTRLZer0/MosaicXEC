@@ -149,6 +149,7 @@ void exportPreparedStats(const XECPreparedProgramStats& source,
         .canonical_enabled_regions = source.canonicalEnabledRegions,
         .maximum_parallel_width = source.maximumParallelWidth,
         .prepared_trace_segments = source.preparedTraceSegments,
+        .trace_resident_register_mask = source.traceResidentRegisterMask,
         .execution_plan_cache_hit = static_cast<uint8_t>(
             source.executionPlanCacheHit ? 1U : 0U),
     };
@@ -170,6 +171,8 @@ void exportExecutionTelemetry(const XECPreparedExecutionTelemetry& source,
         .dispatchless_entries = source.dispatchlessEntries,
         .replicated_entries = source.replicatedEntries,
         .fallback_segments = source.fallbackSegments,
+        .resident_register_mask = source.residentRegisterMask,
+        .resident_flushes = source.residentFlushes,
     };
 }
 
@@ -316,6 +319,7 @@ extern "C" int MosaicXECJITPublishXIR(
                  .enableCanonicalAOT = true,
                  .enableDispatchlessWaves = true,
                  .enablePreparedTraceFastPath = true,
+                 .enableTraceRegisterResidency = true,
                  .fallbackSliceInstructions = 64}))
             return 0;
 
