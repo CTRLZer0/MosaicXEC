@@ -58,6 +58,17 @@ int main() {
     assert(stats.elided_instructions == 0);
     assert(stats.folded_instructions == 0);
 
+    constexpr uintptr_t guestBase = 0x100000U;
+    constexpr size_t guestLength = 0x1000U;
+    MosaicXECJITMutation registered{};
+    assert(MosaicXECJITRegister(
+        reinterpret_cast<void*>(guestBase), guestLength,
+        MOSAIC_XEC_GUEST_PROT_READ | MOSAIC_XEC_GUEST_PROT_EXEC,
+        &registered) == 1);
+    assert(registered.generation != 0);
+    assert(MosaicXECJITBindProgram(
+        handle, reinterpret_cast<const void*>(guestBase + 0x20U)) == 1);
+
     uint64_t expected0 = 0x123456789ULL;
     uint64_t expected1 = 0xfedcba987ULL;
     executeReference(expected0, expected1);
@@ -79,11 +90,30 @@ int main() {
     assert(telemetry.fallback_instructions == 0);
     assert(telemetry.canonical_entries == 1);
 
-    assert(MosaicXECJITReleaseProgram(handle) == 1);
+    // Dirty guest code must invalidate the bound prepared handle automatically.
+    MosaicXECJITMutation dirty{};
+    assert(MosaicXECJITMarkDirty(
+        reinterpret_cast<void*>(guestBase + 0x100U), 0x20U, &dirty) == 1);
+    assert(dirty.generation != registered.generation);
     state.status = MOSAIC_XEC_STATUS_RUNNING;
     assert(MosaicXECJITExecuteProgram(
         handle, memory.data(), memory.size(), &state, 256, &telemetry) == 0);
 
+    // Unbound programs remain available for embeddings that own invalidation.
+    MosaicXECJITProgramHandle unbound = 0;
+    assert(MosaicXECJITPublishXIR(
+        source.data(), source.size(), 0x3U, &unbound, nullptr) == 1);
+    assert(unbound != 0);
+    MosaicXECMachineState unboundState{};
+    unboundState.registers[0] = 7;
+    unboundState.registers[1] = 19;
+    unboundState.status = MOSAIC_XEC_STATUS_RUNNING;
+    assert(MosaicXECJITExecuteProgram(
+        unbound, memory.data(), memory.size(), &unboundState, 256, nullptr) == 1);
+    assert(MosaicXECJITReleaseProgram(unbound) == 1);
+
+    assert(MosaicXECJITUnregister(
+        reinterpret_cast<void*>(guestBase), guestLength) == 1);
     MosaicXECJITDeactivate();
     assert(MosaicXECJITIsActive() == 0);
     return 0;
