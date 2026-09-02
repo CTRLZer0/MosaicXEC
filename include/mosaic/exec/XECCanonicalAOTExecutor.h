@@ -30,6 +30,16 @@ enum class XECCanonicalAOTKernelKind : uint8_t {
     Recurrence8,
 };
 
+/// Static x8 execution topology. Vector4 preserves the validated four-NEON-vector
+/// kernel. The hybrid modes deliberately move the last 2 or 4 contexts onto the
+/// scalar integer pipelines while the remaining contexts stay on NEON. They are
+/// still compile-time host code: no runtime machine-code generation is involved.
+enum class XECCanonicalAOTX8Mode : uint8_t {
+    Vector4 = 0,
+    HybridVector3Scalar2,
+    HybridVector2Scalar4,
+};
+
 struct XECCanonicalAOTRegion {
     XECCanonicalAOTKernelKind kind = XECCanonicalAOTKernelKind::None;
     uint32_t canonicalRegionIndex = 0;
@@ -133,6 +143,23 @@ struct XECCanonicalAOTPreparedBatchResult {
     }
 };
 
+/// Result for a homogeneous prepared stream. The executor validates the complete
+/// stream before modifying any state, then reuses one bound path/topology across
+/// every batch. This is the persistent-worker entry used to remove repeated path
+/// binding/result construction from sustained macro-lane queues.
+struct XECCanonicalAOTPreparedStreamResult {
+    XECVectorBackend backend = XECVectorBackend::Scalar;
+    uint64_t kernelCoveredInstructionsPerContext = 0;
+    uint64_t completedBatches = 0;
+    uint32_t contextCount = 0;
+    uint32_t vectorCount = 0;
+    bool completed = false;
+
+    [[nodiscard]] bool usedVectorBackend() const noexcept {
+        return backend != XECVectorBackend::Scalar && vectorCount != 0;
+    }
+};
+
 [[nodiscard]] bool buildXECCanonicalAOTPlan(
     const XECCompiledProgram& program,
     const XECCanonicalKernelPlan& canonical,
@@ -203,14 +230,26 @@ public:
 
     /// Executes a previously proven canonical-only path. It never falls back or
     /// touches guest memory. Invalid/divergent state fails closed before any
-    /// region executes. This removes repeated region lookup/admission work from
-    /// persistent homogeneous macro-lane queues.
+    /// region executes. `x8Mode` changes only the static host execution topology
+    /// for eight-context Recurrence8 regions; other widths remain vector-only.
     [[nodiscard]] XECCanonicalAOTPreparedBatchResult executePreparedPackedBatch(
         const XECCompiledProgram& program,
         const XECCanonicalKernelPlan& canonical,
         const XECCanonicalAOTPlan& plan,
         const XECCanonicalAOTBatchPath& path,
-        XECVectorBatchState& state) const noexcept;
+        XECVectorBatchState& state,
+        XECCanonicalAOTX8Mode x8Mode = XECCanonicalAOTX8Mode::Vector4) const noexcept;
+
+    /// Executes many homogeneous prepared batches after validating the complete
+    /// stream up front. No batch is modified when validation fails. Once admitted,
+    /// path binding and mode selection are shared across the whole stream.
+    [[nodiscard]] XECCanonicalAOTPreparedStreamResult executePreparedPackedStream(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        const XECCanonicalAOTBatchPath& path,
+        std::span<XECVectorBatchState> states,
+        XECCanonicalAOTX8Mode x8Mode = XECCanonicalAOTX8Mode::Vector4) const noexcept;
 };
 
 }  // namespace mosaic::exec
