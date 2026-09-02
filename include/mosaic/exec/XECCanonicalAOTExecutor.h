@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include <mosaic/exec/XECCPUExecutionShape.h>
 #include <mosaic/exec/XECCanonicalKernelPlan.h>
 #include <mosaic/exec/XECVectorBackend.h>
 #include <mosaic/exec/XECVectorBatchState.h>
@@ -30,15 +31,8 @@ enum class XECCanonicalAOTKernelKind : uint8_t {
     Recurrence8,
 };
 
-/// Static x8 execution topology. Vector4 preserves the validated four-NEON-vector
-/// kernel. The hybrid modes deliberately move the last 2 or 4 contexts onto the
-/// scalar integer pipelines while the remaining contexts stay on NEON. They are
-/// still compile-time host code: no runtime machine-code generation is involved.
-enum class XECCanonicalAOTX8Mode : uint8_t {
-    Vector4 = 0,
-    HybridVector3Scalar2,
-    HybridVector2Scalar4,
-};
+/// Source-compatible canonical name for the shared bounded x8 CPU topology.
+using XECCanonicalAOTX8Mode = XECCPUX8Topology;
 
 struct XECCanonicalAOTRegion {
     XECCanonicalAOTKernelKind kind = XECCanonicalAOTKernelKind::None;
