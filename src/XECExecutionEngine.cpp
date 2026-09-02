@@ -7,7 +7,6 @@
 #include <mosaic/exec/XECExecutionEngine.h>
 
 #include <algorithm>
-#include <limits>
 
 #include <mosaic/exec/XECDispatchlessExecutor.h>
 #include <mosaic/exec/XECReplicatedExecutor.h>
@@ -57,10 +56,8 @@ void finalizeTelemetry(XECPreparedExecutionTelemetry* telemetry) noexcept {
         telemetry->tier = XECPreparedExecutionTier::Hybrid;
     else if (telemetry->canonicalInstructions != 0)
         telemetry->tier = XECPreparedExecutionTier::CanonicalAOT;
-    else if (telemetry->fallbackInstructions != 0)
-        telemetry->tier = XECPreparedExecutionTier::DispatchlessWave;
-    else
-        telemetry->tier = XECPreparedExecutionTier::Replicated;
+    // A fallback-only execution has already recorded whether it used the
+    // dispatchless-wave or replicated entry point; preserve that exact tier.
 }
 
 }  // namespace
@@ -203,9 +200,11 @@ XECExecutionResult XECExecutionEngine::execute(
             slice = std::min<uint64_t>(slice, prepared.options_.fallbackSliceInstructions);
         slice = std::max<uint64_t>(slice, 1);
 
+        const bool useDispatchless =
+            prepared.options_.enableDispatchlessWaves && !prepared.wavePlan().empty();
         const uint64_t beforeSteps = state.steps;
         XECExecutionResult result;
-        if (prepared.options_.enableDispatchlessWaves && !prepared.wavePlan().empty()) {
+        if (useDispatchless) {
             result = dispatchless.execute(
                 program, prepared.wavePlan(), memory, state, slice);
         } else {
@@ -216,6 +215,11 @@ XECExecutionResult XECExecutionEngine::execute(
         if (telemetry) {
             telemetry->fallbackInstructions += executed;
             ++telemetry->fallbackSegments;
+            if (telemetry->canonicalInstructions == 0) {
+                telemetry->tier = useDispatchless
+                    ? XECPreparedExecutionTier::DispatchlessWave
+                    : XECPreparedExecutionTier::Replicated;
+            }
         }
         if (result.status != XECStatus::BudgetExhausted || executed == 0) {
             finalizeTelemetry(telemetry);
