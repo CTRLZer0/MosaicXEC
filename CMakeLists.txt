@@ -36,9 +36,11 @@ add_library(mosaicxec_core
     src/XECWaveKernelPlan.cpp
     src/XECCanonicalKernelPlan.cpp
     src/XECCanonicalAOTExecutor.cpp
+    src/XECCanonicalBatchExecutor.cpp
     src/XECCanonicalCoverage.cpp
     src/XECExecutionEngine.cpp
     src/XECVectorState.cpp
+    src/XECVectorBatchState.cpp
     src/XECVectorKernelExecutor.cpp
     src/XECPackedSIMDExecutor.cpp
     src/XECStaticStencil.cpp
@@ -185,6 +187,7 @@ if(MOSAICXEC_BUILD_BENCHMARKS)
     mosaicxec_add_benchmark(mosaicxec-vector-bench tools/xec-vector-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-packed-pair-bench tools/xec-packed-pair-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-canonical-aot-bench tools/xec-canonical-aot-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-canonical-batch-bench tools/xec-canonical-batch-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-native-reference-bench tools/xec-native-reference-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-mixed-trace-bench tools/xec-mixed-trace-bench/main.cpp)
 
@@ -199,8 +202,6 @@ function(mosaicxec_add_contract target source)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE mosaicxec::core)
     if(NOT MSVC)
-        # Contract tests intentionally use assertions as executable
-        # preconditions; keep them active in Release builds as well.
         target_compile_options(${target} PRIVATE -UNDEBUG)
     else()
         target_compile_options(${target} PRIVATE /UNDEBUG)
