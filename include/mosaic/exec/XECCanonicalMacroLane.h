@@ -35,6 +35,7 @@ enum class XECCanonicalMacroLaneWaitMode : uint8_t {
 
 struct XECCanonicalMacroLanePoolOptions {
     XECCanonicalMacroLaneWaitMode waitMode = XECCanonicalMacroLaneWaitMode::Park;
+    XECCanonicalAOTX8Mode x8Mode = XECCanonicalAOTX8Mode::Vector4;
 };
 
 /// One macro-lane owns a sequence of independent persistent SoA batches. A
@@ -81,7 +82,8 @@ struct XECCanonicalMacroLaneDispatchResult {
 /// own independent pools. On Apple platforms the persistent workers explicitly
 /// adopt the creator thread's QoS class so delegation does not silently demote
 /// synchronous execution. Spin mode is intended for saturated throughput
-/// windows; Park mode avoids burning CPU while idle.
+/// windows; Park mode avoids burning CPU while idle. `x8Mode` selects one of the
+/// bounded static x8 host topologies and is immutable for the pool lifetime.
 class XECCanonicalMacroLanePool {
 public:
     explicit XECCanonicalMacroLanePool(
@@ -110,6 +112,7 @@ public:
     }
     [[nodiscard]] bool firstLaneRunsInline() const noexcept { return true; }
     [[nodiscard]] XECCanonicalMacroLaneWaitMode waitMode() const noexcept;
+    [[nodiscard]] XECCanonicalAOTX8Mode x8Mode() const noexcept;
 
 private:
     struct Impl;
