@@ -96,16 +96,19 @@ void verifyLane(const XECCanonicalMacroLaneResult& laneResult,
     }
 }
 
-void verifyDispatch(const XECCanonicalMacroLaneDispatchResult& result,
-                    const XECCompiledProgram& program,
-                    const Contexts& expected,
-                    const Packed& packed) {
+void verifyDispatchWidth(const XECCanonicalMacroLaneDispatchResult& result,
+                         uint32_t width,
+                         const XECCompiledProgram& program,
+                         const Contexts& expected,
+                         const Packed& packed) {
+    assert(width >= 1 && width <= 4);
     assert(result.succeeded());
-    assert(result.activeMacroLanes == 4);
-    assert(result.contexts == 32);
-    assert(result.dynamicInstructions == 32U * program.instructions.size());
+    assert(result.activeMacroLanes == width);
+    assert(result.contexts == static_cast<uint64_t>(width) * 8U);
+    assert(result.dynamicInstructions ==
+           static_cast<uint64_t>(width) * 8U * program.instructions.size());
 
-    for (uint32_t macro = 0; macro < 4; ++macro)
+    for (uint32_t macro = 0; macro < width; ++macro)
         verifyLane(result.lanes[macro], program, expected[macro], packed[macro]);
 }
 
@@ -126,27 +129,17 @@ void runFreshPoolFirstDispatch(const XECCompiledProgram& program,
     assert(pool.persistentWorkerCount() == 3);
     assert(pool.firstLaneRunsInline());
 
-    // First verify the no-handoff x1 path. This must execute lane zero directly
-    // on the caller without needing a worker epoch while preserving the same
-    // canonical semantics and accounting.
     const auto inlineOnly = pool.execute(
         program, canonical, aot, memory,
         std::span<const XECCanonicalMacroLaneSubmission>(submissions.data(), 1),
         program.instructions.size());
-    assert(inlineOnly.succeeded());
-    assert(inlineOnly.activeMacroLanes == 1);
-    assert(inlineOnly.contexts == 8);
-    assert(inlineOnly.dynamicInstructions == 8U * program.instructions.size());
-    verifyLane(inlineOnly.lanes[0], program, expected[0], packed[0]);
+    verifyDispatchWidth(inlineOnly, 1, program, expected, packed);
 
-    // Recreate inputs because the inline execution consumed lane zero. Execute
-    // immediately after construction/inline use to retain the lost-first-epoch
-    // regression for the three persistent peer workers.
     prepareContexts(program, memory, salt + 1U, initial, expected, packed);
     submissions = submissionsFor(packed);
     const auto result = pool.execute(
         program, canonical, aot, memory, submissions, program.instructions.size());
-    verifyDispatch(result, program, expected, packed);
+    verifyDispatchWidth(result, 4, program, expected, packed);
 }
 }
 
@@ -176,8 +169,6 @@ int main() {
     std::array<std::byte, 1> memoryStorage{};
     std::span<std::byte> memory(memoryStorage);
 
-    // First-dispatch regression in both wait modes. Reconstructing the pool
-    // several times intentionally varies persistent-worker start scheduling.
     for (uint64_t iteration = 0; iteration < 4; ++iteration) {
         runFreshPoolFirstDispatch(
             *program, canonical, aot, memory,
@@ -187,9 +178,7 @@ int main() {
             XECCanonicalMacroLaneWaitMode::Spin, 200U + iteration * 2U);
     }
 
-    // Epoch progression regression: repeatedly republish new peer payload state
-    // on one persistent Park pool. execute() must leave all three worker threads
-    // quiescent before the next payload rewrite while lane zero runs inline.
+    // Repeated x4 epochs keep exercising cache hits and full peer quiescence.
     XECCanonicalMacroLanePool pool;
     assert(pool.persistentWorkerCount() == 3);
     Contexts initial{};
@@ -200,11 +189,30 @@ int main() {
         auto submissions = submissionsFor(packed);
         const auto result = pool.execute(
             *program, canonical, aot, memory, submissions, source.size());
-        verifyDispatch(result, *program, expected, packed);
+        verifyDispatchWidth(result, 4, *program, expected, packed);
     }
 
-    // A partial budget cannot be admitted into the parallel canonical-only
-    // domain because it would require instruction-granularity fallback.
+    // Width-transition regression for per-worker epochs and active-only spin.
+    // The same Spin pool repeatedly parks/reactivates peers while reusing the
+    // exact prepared canonical path from its bounded admission cache.
+    XECCanonicalMacroLanePool adaptivePool({
+        .waitMode = XECCanonicalMacroLaneWaitMode::Spin,
+    });
+    constexpr std::array<uint32_t, 12> widths = {
+        1, 2, 3, 4, 2, 1, 4, 3, 2, 4, 1, 2,
+    };
+    for (uint64_t step = 0; step < widths.size(); ++step) {
+        const uint32_t width = widths[step];
+        prepareContexts(*program, memory, 5000U + step, initial, expected, packed);
+        auto submissions = submissionsFor(packed);
+        const auto result = adaptivePool.execute(
+            *program, canonical, aot, memory,
+            std::span<const XECCanonicalMacroLaneSubmission>(
+                submissions.data(), width),
+            source.size());
+        verifyDispatchWidth(result, width, *program, expected, packed);
+    }
+
     prepareContexts(*program, memory, 9999U, initial, expected, packed);
     auto submissions = submissionsFor(packed);
     const auto rejected = pool.execute(
