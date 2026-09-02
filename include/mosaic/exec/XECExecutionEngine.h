@@ -74,6 +74,7 @@ class XECPreparedProgram {
 public:
     [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(compiled_); }
     [[nodiscard]] const XECPreparedProgramStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] const XECPreparedProgramOptions& options() const noexcept { return options_; }
     [[nodiscard]] const XECCompiledProgram* compiled() const noexcept { return compiled_.get(); }
     [[nodiscard]] const XECCanonicalKernelPlan& canonicalPlan() const noexcept {
         return canonical_;
