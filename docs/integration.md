@@ -1,256 +1,96 @@
-# Integrating MosaicXEC
+# MosaicXEC integration
 
-MosaicXEC is an external execution engine with deep host integration through explicit provider contracts. The engine must not depend on host-specific loader, process, graphics, UI, lifecycle, or guest-ISA translator implementations.
+MosaicXEC is an AOT-only heterogeneous execution backend. Frontends lower work to XIR; XEC owns validation, preparation, backend selection and execution. No public API returns an executable host pointer and no runtime host-code generation is required.
 
-## Dependency direction
+## Preferred embedding surface
 
-```text
-host application / runtime
-        |            \
-        |             +--> guest frontend / translator
-        |                         |
-        |                        XIR
-        |                         |
-        +------------------> MosaicXEC
-                              |
-                 prepared execution engine
-              cache / canonical / traces
-                   CPU / accelerators
-```
-
-The host adapter may be tightly integrated with its application. Only dependency direction is constrained: MosaicXEC never includes application-private types and never depends on a guest-specific translator.
-
-## CMake package
-
-Installed consumption:
-
-```cmake
-find_package(MosaicXEC CONFIG REQUIRED)
-target_link_libraries(my_runtime PRIVATE mosaicxec::core)
-```
-
-For repository/superproject development:
-
-```cmake
-add_subdirectory(path/to/MosaicXEC)
-target_link_libraries(my_runtime PRIVATE mosaicxec::core)
-```
-
-Apple hosts that use the accelerator backend link `mosaicxec::metal` in addition to `mosaicxec::core`.
-
-## Preferred C++ embedding: prepared programs
-
-Most consumers should use `XECExecutionEngine` rather than manually constructing canonical, wave, SIMD and replicated plans.
+For new runtimes and emulators, use `XECExecutionEngine` rather than binding directly to individual execution tiers.
 
 ```cpp
 #include <mosaic/exec/XECExecutionEngine.h>
 
-mosaic::exec::XECExecutionEngine xec;
+mosaic::exec::XECExecutionEngine engine;
 mosaic::exec::XECPreparedProgram program;
 std::string diagnostic;
 
-if (!xec.prepare(xir, program, diagnostic, {
-        .boundaryLiveRegisterMask = guestVisibleRegisters,
-    })) {
-    // translation/preparation failure
+if (!engine.prepare(xir, program, diagnostic)) {
+    // Translation/preparation failure.
 }
 
 mosaic::exec::XECMachineState state{};
-mosaic::exec::XECPreparedExecutionTelemetry telemetry;
-const auto result = xec.execute(
-    program, guestMemory, state, instructionBudget, &telemetry);
+auto result = engine.execute(program, guestMemory, state, instructionBudget);
 ```
 
-`prepare()` validates and caches the optimized program once, derives canonical AOT admission and the shared dataflow-wave plan, and keeps those details behind an immutable prepared handle.
+`XECExecutionEngine` owns:
 
-`execute()` can move between execution tiers inside one logical run:
+- XIR validation;
+- optimized execution-plan caching;
+- canonical AOT admission;
+- trace-fast segmentation;
+- dispatchless-wave planning;
+- replicated fallback;
+- re-entry into faster tiers after uncovered work.
 
-```text
-canonical AOT region
-        |
-        v
-uncovered memory/control gap
-        |
-        v
-canonical AOT region again
-```
+Correctness must never depend on canonical coverage.
 
-A canonical miss therefore does not force the rest of a trace onto one slow path. The engine executes only the uncovered segment through dispatchless/replicated fallback and re-checks for a canonical kernel afterwards.
+## JIT-style migration
 
-`XECPreparedExecutionTelemetry` reports how many dynamic instructions actually used canonical execution versus fallback. This is the preferred application-level coverage signal.
-
-## Migrating an existing JIT
-
-XEC intentionally provides a migration model similar to a code cache without pretending that an XEC handle is a host function pointer.
+Existing DBT/JIT integrations can map their lifecycle onto `XECJITBridge`:
 
 ```text
 traditional JIT                 MosaicXEC
----------------------------     -------------------------------------
-emit host machine code          lower guest code to XIR
-finalize RW -> RX code          MosaicXECJITPublishXIR(...)
-store function pointer          store MosaicXECJITProgramHandle
-call native entry               MosaicXECJITExecuteProgram(...)
-dirty/invalidate code page      MosaicXECJITMarkDirty(...)
-release code allocation         MosaicXECJITReleaseProgram(...)
+---------------------------     ------------------------------
+emit host code                  lower guest work to XIR
+finalize block                  prepare/publish XIR
+store executable pointer        store opaque prepared handle
+call host block                 execute prepared handle
+invalidate code cache           invalidate guest generation
+release code                    release prepared handle
 ```
 
-Minimal C flow:
+The bridge is generation-aware and deliberately does not expose executable memory.
 
-```c
-#include <mosaic/exec/XECJITBridge.h>
+## Emulator boundary
 
-MosaicXECJITActivate();
+Guest frontends should own:
 
-MosaicXECJITProgramHandle handle = 0;
-MosaicXECPreparedProgramStats stats = {0};
+- instruction decoding;
+- guest architectural semantics;
+- block/trace identity;
+- guest-memory lifetime;
+- helper/syscall implementation;
+- executable-code invalidation.
 
-if (!MosaicXECJITPublishXIR(
-        xir,
-        xir_count,
-        guest_visible_register_mask,
-        &handle,
-        &stats)) {
-    /* MosaicXECJITLastError() */
-}
+They should not encode policy around:
 
-MosaicXECMachineState state = {0};
-state.status = MOSAIC_XEC_STATUS_RUNNING;
-MosaicXECExecutionTelemetry telemetry = {0};
+- a particular canonical kernel;
+- x8 SIMD topology;
+- macro-lane width;
+- CPU-vs-Metal choice;
+- benchmark-specific recurrence structure.
 
-MosaicXECJITExecuteProgram(
-    handle,
-    guest_memory,
-    guest_memory_size,
-    &state,
-    instruction_budget,
-    &telemetry);
-```
+See `emulator-integration-contract.md` for the frozen PR #6 emulator-facing contract and the first real-emulation benchmark gate.
 
-The C bridge exposes stable numeric XIR opcode/status constants so a C, C++, Rust FFI or emulator core does not need to include C++ execution types.
+## Adaptive scheduling
 
-### Guest code-cache binding and invalidation
+`XECAdaptiveScheduler` is the single scheduling authority. It consumes factual execution evidence and recomputes policy rather than persisting live scheduling decisions.
 
-An existing JIT usually associates compiled blocks with guest executable pages. XEC can preserve that lifecycle using its Virtual-JIT generation metadata.
+Backend CPU/Metal timing remains available through the existing adaptive cost model. PR #6 also adds runtime CPU-throughput-shape evidence for canonical x8/macro execution. Shape candidates are compared by normalized nanoseconds per real dynamic XIR, so different macro widths remain comparable.
 
-```c
-MosaicXECJITMutation mutation = {0};
-MosaicXECJITRegister(
-    guest_code_base,
-    guest_code_size,
-    MOSAIC_XEC_GUEST_PROT_READ | MOSAIC_XEC_GUEST_PROT_EXEC,
-    &mutation);
+With insufficient CPU-shape evidence, the scheduler selects conservative `Vector4 x1` rather than guessing a device-specific optimum.
 
-MosaicXECJITBindProgram(handle, guest_pc);
-```
+## Persistent evidence
 
-A bound handle captures the containing logical region's base, length and generation. The following operations invalidate overlapping bound prepared programs automatically:
+`XECPersistentState` stores stable workload/trace/backend evidence under caller-owned persistent identities. Runtime guest addresses are not persistent identities.
 
-- `MosaicXECJITMarkDirty`;
-- a protection mutation that changes the region generation;
-- `MosaicXECJITUnregister`.
+CPU topology/width evidence introduced by PR #6 is intentionally not added to the persistent-state wire format yet. Real emulator traces should establish which shape dimensions remain valid across process restarts, emulator revisions and hardware environments before the format is extended.
 
-`MosaicXECJITExecuteProgram` also verifies the captured generation before execution, so a stale bound handle fails closed even if an embedding retains it accidentally.
+## Performance reporting
 
-Programs may remain unbound when the embedding already owns a stronger invalidation domain. Unbound handles are not invalidated by guest-region mutations.
+Always distinguish:
 
-### What changes in a JIT frontend
+- single-context raw dynamic XIR/s;
+- aggregate raw XIR/s across real independent contexts;
+- source-equivalent throughput where XIR is not executed directly.
 
-The reusable migration boundary should be the **lowering stage**, not the guest decoder. Existing projects can keep:
-
-- guest decode;
-- block discovery;
-- register/flag semantics;
-- invalidation policy;
-- page ownership;
-- guest memory and MMU/TLB layers.
-
-Replace the final host-code emission surface with XIR construction and publish the resulting XIR to XEC. This keeps the ISA-specific frontend independent while allowing XEC to improve its execution tiers without requiring integration changes in every consumer.
-
-XEC never returns an executable host pointer. `MosaicXECJITHostProtection()` maps logical guest execute permission to ordinary readable host data rather than making host memory executable.
-
-## Canonical coverage feedback
-
-`XECCanonicalCoverage` is a control-plane analysis for growing the finite AOT catalog from real workloads.
-
-```cpp
-mosaic::exec::XECCanonicalCoverageReport report;
-analyzeXECCanonicalCoverage(
-    program.canonicalPlan(),
-    program.canonicalAOTPlan(),
-    report,
-    diagnostic);
-```
-
-It reports current AOT coverage and repeated canonical motifs that are structurally reusable but not yet represented by a signed kernel. Immediate values remain operand data and do not fragment topology identity.
-
-This report should eventually be weighted with the existing trace/profiler execution evidence. Do not create a parallel hotness profiler only for canonical kernels.
-
-## Process-owned resources
-
-Some platform resources are naturally owned by the embedding process. MosaicXEC accepts these through `XECHostServices`.
-
-```cpp
-#include <mosaic/exec/XECHostServices.h>
-
-mosaic::exec::XECHostServices services;
-services.userContext = appContext;
-services.nativeMetalDevice = [](void* context) noexcept -> void* {
-    return static_cast<AppContext*>(context)->nativeMetalDevice();
-};
-mosaic::exec::setXECHostServices(services);
-```
-
-The returned Metal device is borrowed. MosaicXEC does not release it.
-
-For Mosaic this means XEC reuses the existing process-wide graphics Metal device rather than creating a parallel ownership domain.
-
-## Translator boundary
-
-MosaicXEC deliberately does **not** ship a guest decoder. Guest decoding and translation products live outside the execution engine.
-
-Within the Mosaic project family:
-
-- `CTRLZer0/MosaicX86-64` owns x86-64 decoding/addressing, lowering/AOT artifacts and Darwin x86-64 runtime semantics;
-- MosaicXEC owns guest-agnostic XIR optimization/execution, caches, canonical kernels, traces, profiling and scheduling;
-- Mosaic owns product/runtime orchestration, loader/process infrastructure, signing, graphics ownership, runner isolation and mobile-host integration.
-
-The intended rule is:
-
-> MosaicX86-64 generates/translates; MosaicXEC executes/optimizes; Mosaic orchestrates.
-
-MosaicX86-64 may consume MosaicXEC public execution contracts, but MosaicXEC must never depend back on MosaicX86-64.
-
-## What remains host/frontend-owned
-
-A host or frontend should normally keep:
-
-- guest ISA or bytecode decoding;
-- ISA-specific lowering/translation policy;
-- process and application lifecycle;
-- loader and image ownership;
-- graphics presentation ownership;
-- application sandbox/policy decisions;
-- host-specific logging and UI;
-- guest memory/MMU semantics not represented directly by XIR;
-- mapping guest invalidation events into XEC when using an unbound handle model.
-
-## What belongs in MosaicXEC
-
-The reusable engine owns:
-
-- XIR and canonical XIR semantics;
-- structural validation, effects, liveness and dataflow;
-- generational translation identities and caches;
-- prepared-program planning and hybrid tier re-entry;
-- canonical AOT admission and motif coverage analysis;
-- trace selection/materialization/planning;
-- profiling and adaptive cost modelling;
-- CPU scalar/replicated/dispatchless/SIMD execution;
-- accelerator admission/scheduling;
-- in-flight ownership and guest-memory hazard tracking;
-- Virtual-JIT metadata and JIT-migration contracts;
-- backend telemetry and benchmark surfaces.
-
-## Versioning
-
-Consumers should pin MosaicXEC to a tested version or commit. The C++ ABI is still research-grade. The C migration bridge is intentionally simple and fixed-layout, but should also be version-pinned until a formal stable ABI version is declared.
+Synthetic canonical throughput is a backend ceiling, not an application-level JIT comparison.
