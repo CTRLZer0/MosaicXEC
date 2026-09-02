@@ -72,10 +72,80 @@ struct XECCanonicalAOTBatchResult {
     }
 };
 
+/// Immutable process-local proof that a start PC and exact instruction budget
+/// are covered entirely by already-enabled canonical AOT regions. It is built
+/// once from immutable prepared plans and then reused by hot multi-context
+/// queues. The object owns only data/indices; it never owns executable memory.
+class XECCanonicalAOTBatchPath {
+public:
+    XECCanonicalAOTBatchPath() = default;
+    XECCanonicalAOTBatchPath(XECCanonicalAOTBatchPath&&) noexcept = default;
+    XECCanonicalAOTBatchPath& operator=(XECCanonicalAOTBatchPath&&) noexcept = default;
+    XECCanonicalAOTBatchPath(const XECCanonicalAOTBatchPath&) = delete;
+    XECCanonicalAOTBatchPath& operator=(const XECCanonicalAOTBatchPath&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return valid_; }
+    [[nodiscard]] uint64_t startPC() const noexcept { return startPC_; }
+    [[nodiscard]] uint64_t endPC() const noexcept { return endPC_; }
+    [[nodiscard]] uint64_t instructionBudget() const noexcept {
+        return instructionBudget_;
+    }
+    [[nodiscard]] size_t regionCount() const noexcept { return regionIndices_.size(); }
+
+private:
+    friend bool buildXECCanonicalAOTBatchPath(
+        const XECCompiledProgram&,
+        const XECCanonicalKernelPlan&,
+        const XECCanonicalAOTPlan&,
+        uint64_t,
+        uint64_t,
+        XECCanonicalAOTBatchPath&,
+        std::string&);
+    friend class XECCanonicalAOTCPUExecutor;
+
+    const XECCompiledProgram* program_ = nullptr;
+    const XECCanonicalKernelPlan* canonical_ = nullptr;
+    const XECCanonicalAOTPlan* plan_ = nullptr;
+    uint64_t executionPlanIdentity_ = 0;
+    uint64_t startPC_ = 0;
+    uint64_t endPC_ = 0;
+    uint64_t instructionBudget_ = 0;
+    std::vector<uint32_t> regionIndices_;
+    bool valid_ = false;
+};
+
+/// Compact result for exact prepared batch execution. Unlike the general batch
+/// result it does not duplicate per-lane status values that already live in the
+/// architectural state. `completed` means the exact prepared path consumed its
+/// full budget without fallback.
+struct XECCanonicalAOTPreparedBatchResult {
+    XECVectorBackend backend = XECVectorBackend::Scalar;
+    uint64_t kernelCoveredInstructionsPerContext = 0;
+    uint32_t contextCount = 0;
+    uint32_t vectorCount = 0;
+    bool completed = false;
+
+    [[nodiscard]] bool usedVectorBackend() const noexcept {
+        return backend != XECVectorBackend::Scalar && vectorCount != 0;
+    }
+};
+
 [[nodiscard]] bool buildXECCanonicalAOTPlan(
     const XECCompiledProgram& program,
     const XECCanonicalKernelPlan& canonical,
     XECCanonicalAOTPlan& output,
+    std::string& diagnostic);
+
+/// Builds an exact no-fallback batch path. Preparation may allocate and is
+/// intentionally outside the execution hot path. `program`, `canonical`, and
+/// `plan` must remain alive and immutable while the returned path is reused.
+[[nodiscard]] bool buildXECCanonicalAOTBatchPath(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    uint64_t startPC,
+    uint64_t instructionBudget,
+    XECCanonicalAOTBatchPath& output,
     std::string& diagnostic);
 
 class XECCanonicalAOTCPUExecutor {
@@ -127,6 +197,17 @@ public:
         std::span<std::byte> memory,
         XECVectorBatchState& state,
         uint64_t instructionBudget) const;
+
+    /// Executes a previously proven canonical-only path. It never falls back or
+    /// touches guest memory. Invalid/divergent state fails closed before any
+    /// region executes. This removes repeated region lookup/admission work from
+    /// persistent homogeneous macro-lane queues.
+    [[nodiscard]] XECCanonicalAOTPreparedBatchResult executePreparedPackedBatch(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        const XECCanonicalAOTBatchPath& path,
+        XECVectorBatchState& state) const noexcept;
 };
 
 }  // namespace mosaic::exec
