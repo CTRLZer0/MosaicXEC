@@ -60,6 +60,7 @@ enum {
     MOSAIC_XEC_EXEC_TIER_DISPATCHLESS_WAVE = 1,
     MOSAIC_XEC_EXEC_TIER_CANONICAL_AOT = 2,
     MOSAIC_XEC_EXEC_TIER_HYBRID = 3,
+    MOSAIC_XEC_EXEC_TIER_TRACE_FAST = 4,
 };
 
 typedef struct MosaicXECJITMutation {
@@ -99,20 +100,24 @@ typedef struct MosaicXECPreparedProgramStats {
     uint64_t optimized_fast_operations;
     uint64_t canonical_covered_operations;
     uint64_t wave_grouped_operations;
+    uint64_t trace_fast_instructions;
     uint64_t elided_instructions;
     uint64_t folded_instructions;
     uint32_t canonical_enabled_regions;
     uint32_t maximum_parallel_width;
+    uint32_t prepared_trace_segments;
     uint8_t execution_plan_cache_hit;
 } MosaicXECPreparedProgramStats;
 
 typedef struct MosaicXECExecutionTelemetry {
     uint8_t tier;
     uint64_t canonical_instructions;
+    uint64_t trace_fast_instructions;
     uint64_t dispatchless_instructions;
     uint64_t replicated_instructions;
     uint64_t fallback_instructions;
     uint32_t canonical_entries;
+    uint32_t trace_fast_entries;
     uint32_t dispatchless_entries;
     uint32_t replicated_entries;
     uint32_t fallback_segments;
