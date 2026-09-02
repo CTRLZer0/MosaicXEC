@@ -212,8 +212,7 @@ bool sameState(const XECMachineState& a, const XECMachineState& b,
             a.registers[reg] != b.registers[reg])
             return false;
     }
-    return
-           a.programCounter == b.programCounter && a.steps == b.steps &&
+    return a.programCounter == b.programCounter && a.steps == b.steps &&
            a.predicate == b.predicate && a.status == b.status &&
            std::memcmp(aMemory.data(), bMemory.data(), aMemory.size()) == 0;
 }
@@ -222,7 +221,7 @@ void print(const char* name, const char* classification,
            const BenchResult& result, uint64_t xir) {
     const double throughput = result.timing.p50 == 0.0
         ? 0.0 : static_cast<double>(xir) * 1000.0 / result.timing.p50;
-    std::cout << std::left << std::setw(24) << name
+    std::cout << std::left << std::setw(30) << name
               << std::setw(14) << classification << std::right
               << std::setw(12) << std::fixed << std::setprecision(2) << result.timing.min
               << std::setw(12) << result.timing.p50
@@ -247,19 +246,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Temporary registers are private to the canonical region; the live-out
-    // mask is the architectural state contract at each prepared boundary.
     constexpr uint32_t liveOut =
         (uint32_t{1} << 0) | (uint32_t{1} << 1) | (uint32_t{1} << 8) |
         (uint32_t{1} << 9) | (uint32_t{1} << 10);
     XECExecutionEngine engine;
+    XECPreparedProgram regionFallback;
     XECPreparedProgram prepared;
     std::string diagnostic;
     if (!engine.prepare(
+            source, regionFallback, diagnostic,
+            {.boundaryLiveRegisterMask = liveOut,
+             .enableCanonicalAOT = true,
+             .enableDispatchlessWaves = true,
+             .enablePreparedTraceFastPath = false,
+             .fallbackSliceInstructions = 32}) ||
+        !engine.prepare(
             source, prepared, diagnostic,
             {.boundaryLiveRegisterMask = liveOut,
              .enableCanonicalAOT = true,
              .enableDispatchlessWaves = true,
+             .enablePreparedTraceFastPath = true,
              .fallbackSliceInstructions = 32})) {
         std::cerr << diagnostic << '\n';
         return 2;
@@ -275,59 +281,54 @@ int main(int argc, char** argv) {
 
     XECReplicatedCPUExecutor replicated;
     XECPreparedExecutionTelemetry representativeTelemetry{};
-    // Semantic cross-check across multiple runtime inputs before timing.
+    XECPreparedExecutionTelemetry representativeFallbackTelemetry{};
     for (uint64_t seed : {0ULL, 1ULL, 0x123456789ULL, 0xfedcba987ULL}) {
-        XECMachineState expected{};
-        XECMachineState actual{};
-        XECMachineState native{};
+        XECMachineState expected{}, fallback{}, actual{}, native{};
         initialize(expected, seed);
+        initialize(fallback, seed);
         initialize(actual, seed);
         initialize(native, seed);
-        std::array<std::byte, 8> expectedMemory{};
-        std::array<std::byte, 8> actualMemory{};
-        std::array<std::byte, 8> nativeMemory{};
+        std::array<std::byte, 8> expectedMemory{}, fallbackMemory{}, actualMemory{}, nativeMemory{};
         const auto a = replicated.execute(
             *prepared.compiled(), expectedMemory, expected, source.size());
+        XECPreparedExecutionTelemetry fallbackTelemetry;
+        const auto fb = engine.execute(
+            regionFallback, fallbackMemory, fallback, source.size(), &fallbackTelemetry);
         XECPreparedExecutionTelemetry telemetry;
         const auto b = engine.execute(
             prepared, actualMemory, actual, source.size(), &telemetry);
         executeNativeReference(native, nativeMemory);
-        if (a.status != XECStatus::Halted || b.status != XECStatus::Halted ||
+        const bool semanticMatch =
+            sameState(expected, fallback, expectedMemory, fallbackMemory, liveOut) &&
+            sameState(expected, actual, expectedMemory, actualMemory, liveOut) &&
+            sameState(expected, native, expectedMemory, nativeMemory, liveOut);
+        if (a.status != XECStatus::Halted || fb.status != XECStatus::Halted ||
+            b.status != XECStatus::Halted ||
             native.status != static_cast<uint32_t>(XECStatus::Halted) ||
-            !sameState(expected, actual, expectedMemory, actualMemory, liveOut) ||
-            !sameState(expected, native, expectedMemory, nativeMemory, liveOut) ||
-            telemetry.canonicalInstructions != 240 || telemetry.fallbackInstructions != 16 ||
+            !semanticMatch ||
+            fallbackTelemetry.canonicalInstructions != 240 ||
+            fallbackTelemetry.fallbackInstructions != 16 ||
+            telemetry.canonicalInstructions != 240 ||
+            telemetry.traceFastInstructions != 16 ||
+            telemetry.fallbackInstructions != 0 ||
+            telemetry.replicatedInstructions != 0 ||
+            telemetry.dispatchlessInstructions != 0 ||
             telemetry.tier != XECPreparedExecutionTier::Hybrid) {
             std::cerr << "mixed trace semantic/coverage validation failed"
                       << " replicatedStatus=" << static_cast<uint32_t>(a.status)
-                      << " hybridStatus=" << static_cast<uint32_t>(b.status)
+                      << " fallbackStatus=" << static_cast<uint32_t>(fb.status)
+                      << " preparedStatus=" << static_cast<uint32_t>(b.status)
                       << " nativeStatus=" << native.status
-                      << " stateMatch=" << (sameState(expected, actual, expectedMemory, actualMemory, liveOut) ? "true" : "false")
-                      << " nativeMatch=" << (sameState(expected, native, expectedMemory, nativeMemory, liveOut) ? "true" : "false")
+                      << " semanticMatch=" << (semanticMatch ? "true" : "false")
                       << " canonical=" << telemetry.canonicalInstructions
+                      << " traceFast=" << telemetry.traceFastInstructions
                       << " fallback=" << telemetry.fallbackInstructions
-                      << " tier=" << static_cast<uint32_t>(telemetry.tier);
-            for (uint32_t reg = 0; reg < 32; ++reg) {
-                if (expected.registers[reg] != actual.registers[reg]) {
-                    std::cerr << " reg" << reg << "=" << expected.registers[reg]
-                              << "/" << actual.registers[reg];
-                    break;
-                }
-            }
-            if (expected.programCounter != actual.programCounter)
-                std::cerr << " pc=" << expected.programCounter << "/"
-                          << actual.programCounter;
-            if (expected.steps != actual.steps)
-                std::cerr << " steps=" << expected.steps << "/" << actual.steps;
-            if (expected.predicate != actual.predicate)
-                std::cerr << " predicate=" << expected.predicate << "/"
-                          << actual.predicate;
-            if (std::memcmp(expectedMemory.data(), actualMemory.data(), expectedMemory.size()) != 0)
-                std::cerr << " memoryMismatch";
-            std::cerr << '\n';
+                      << " regionFallback=" << fallbackTelemetry.fallbackInstructions
+                      << '\n';
             return 4;
         }
         representativeTelemetry = telemetry;
+        representativeFallbackTelemetry = fallbackTelemetry;
     }
 
     const auto replicatedTiming = benchmark(warmups, samples, [&](size_t sample) {
@@ -345,7 +346,25 @@ int main(int argc, char** argv) {
         return hash;
     });
 
-    const auto hybridTiming = benchmark(warmups, samples, [&](size_t sample) {
+    const auto regionFallbackTiming = benchmark(warmups, samples, [&](size_t sample) {
+        uint64_t hash = kHashOffset;
+        for (uint32_t execution = 0; execution < kExecutionsPerSample; ++execution) {
+            const uint64_t seed = sample * kExecutionsPerSample + execution;
+            XECMachineState state{};
+            initialize(state, seed);
+            std::array<std::byte, 8> memory{};
+            XECPreparedExecutionTelemetry telemetry;
+            const auto result = engine.execute(
+                regionFallback, memory, state, source.size(), &telemetry);
+            if (result.status != XECStatus::Halted ||
+                telemetry.canonicalInstructions != 240 ||
+                telemetry.fallbackInstructions != 16) std::abort();
+            hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
+        }
+        return hash;
+    });
+
+    const auto preparedTiming = benchmark(warmups, samples, [&](size_t sample) {
         uint64_t hash = kHashOffset;
         for (uint32_t execution = 0; execution < kExecutionsPerSample; ++execution) {
             const uint64_t seed = sample * kExecutionsPerSample + execution;
@@ -357,7 +376,8 @@ int main(int argc, char** argv) {
                 prepared, memory, state, source.size(), &telemetry);
             if (result.status != XECStatus::Halted ||
                 telemetry.canonicalInstructions != 240 ||
-                telemetry.fallbackInstructions != 16) std::abort();
+                telemetry.traceFastInstructions != 16 ||
+                telemetry.fallbackInstructions != 0) std::abort();
             hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
         }
         return hash;
@@ -377,11 +397,13 @@ int main(int argc, char** argv) {
         return hash;
     });
 
-    const bool checksumsValid = replicatedTiming.checksum == hybridTiming.checksum &&
+    const bool checksumsValid = replicatedTiming.checksum == regionFallbackTiming.checksum &&
+        replicatedTiming.checksum == preparedTiming.checksum &&
         replicatedTiming.checksum == nativeTiming.checksum;
-    const double sourceCoverage =
+    const double canonicalCoverage =
         100.0 * static_cast<double>(prepared.stats().canonicalCoveredOperations) /
         static_cast<double>(source.size());
+    const double preparedCoverage = prepared.stats().preparedFastCoverage() * 100.0;
     uint64_t branchCount = 0;
     uint64_t memoryOperationCount = 0;
     for (const auto& instruction : source) {
@@ -399,15 +421,18 @@ int main(int argc, char** argv) {
     }
     const uint64_t runtimeFastOps =
         representativeTelemetry.canonicalInstructions +
+        representativeTelemetry.traceFastInstructions +
         representativeTelemetry.dispatchlessInstructions +
         representativeTelemetry.replicatedInstructions;
 
     std::cout << "MosaicXEC mixed-emulator-trace sourceXIR=" << source.size()
               << " canonicalCovered=" << prepared.stats().canonicalCoveredOperations
-              << " sourceCoveragePercent=" << std::fixed << std::setprecision(2)
-              << sourceCoverage
-              << " canonicalRegions=" << prepared.stats().canonicalEnabledRegions
-              << " fallbackXIR=16 exec/sample=" << kExecutionsPerSample
+              << " canonicalCoveragePercent=" << std::fixed << std::setprecision(2)
+              << canonicalCoverage
+              << " preparedFastCoveragePercent=" << preparedCoverage
+              << " traceFastXIR=" << prepared.stats().traceFastInstructions
+              << " preparedSegments=" << prepared.stats().preparedTraceSegments
+              << " exec/sample=" << kExecutionsPerSample
               << " warmups=" << warmups << " samples=" << samples << '\n';
     std::cout << "canonicalPlanCoveragePercent=" << coverage.aotCoverage() * 100.0
               << " repeatedMotifCoveragePercent=" << coverage.repeatedMotifCoverage() * 100.0
@@ -417,8 +442,11 @@ int main(int argc, char** argv) {
               << " folded=" << prepared.stats().foldedInstructions
               << " runtimeFastOps=" << runtimeFastOps
               << " canonicalInstructions=" << representativeTelemetry.canonicalInstructions
+              << " traceFastInstructions=" << representativeTelemetry.traceFastInstructions
               << " dispatchlessInstructions=" << representativeTelemetry.dispatchlessInstructions
               << " replicatedInstructions=" << representativeTelemetry.replicatedInstructions
+              << " fallbackInstructions=" << representativeTelemetry.fallbackInstructions
+              << " regionFallbackInstructions=" << representativeFallbackTelemetry.fallbackInstructions
               << " fallbackSegments=" << representativeTelemetry.fallbackSegments
               << " branchCount=" << branchCount
               << " memoryOperationCount=" << memoryOperationCount
@@ -430,23 +458,30 @@ int main(int argc, char** argv) {
               << " buildConfiguration=" << MOSAICXEC_BUILD_CONFIGURATION
               << " thinLTO=" << (MOSAICXEC_THINLTO ? "true" : "false")
               << " sourceCommit=" << MOSAICXEC_SOURCE_COMMIT << '\n';
-    std::cout << std::left << std::setw(24) << "tier" << std::right
+    std::cout << std::left << std::setw(30) << "tier" << std::right
               << std::setw(12) << "min ns" << std::setw(12) << "p50 ns"
               << std::setw(12) << "p95 ns" << std::setw(12) << "p99 ns"
               << std::setw(12) << "max ns" << std::setw(18) << "M XIR/s" << '\n';
     print("replicated-8", "raw dynamic", replicatedTiming, source.size());
-    print("hybrid prepared XEC", "raw dynamic", hybridTiming, source.size());
+    print("hybrid region fallback", "raw dynamic", regionFallbackTiming, source.size());
+    print("prepared trace-fast XEC", "raw dynamic", preparedTiming, source.size());
     print("native-AOT reference", "equivalent", nativeTiming, source.size());
+
+    const double preparedSpeedup = preparedTiming.timing.p50 == 0.0
+        ? 0.0 : regionFallbackTiming.timing.p50 / preparedTiming.timing.p50;
+    const double nativeFraction = preparedTiming.timing.p50 == 0.0
+        ? 0.0 : nativeTiming.timing.p50 / preparedTiming.timing.p50;
     std::cout << "replicatedChecksum=" << replicatedTiming.checksum
-              << " hybridChecksum=" << hybridTiming.checksum
+              << " regionFallbackChecksum=" << regionFallbackTiming.checksum
+              << " preparedChecksum=" << preparedTiming.checksum
               << " nativeChecksum=" << nativeTiming.checksum
-              << " canonicalLatencyOverNative="
+              << " traceFastSpeedupVsRegionFallback=" << preparedSpeedup
+              << " preparedLatencyOverNative="
               << (nativeTiming.timing.p50 == 0.0 ? 0.0 :
-                  hybridTiming.timing.p50 / nativeTiming.timing.p50)
-              << " canonicalThroughputFractionOfNative="
-              << (hybridTiming.timing.p50 == 0.0 ? 0.0 :
-                  nativeTiming.timing.p50 / hybridTiming.timing.p50)
+                  preparedTiming.timing.p50 / nativeTiming.timing.p50)
+              << " preparedThroughputFractionOfNative=" << nativeFraction
               << " valid=" << (checksumsValid ? "true" : "false") << '\n';
+
     std::cout << "{\"benchmark\":\"mixed-emulator-trace\",\"sourceXIR\":"
               << prepared.stats().sourceInstructions
               << ",\"optimizedFastOps\":" << prepared.stats().optimizedFastOperations
@@ -454,29 +489,42 @@ int main(int argc, char** argv) {
               << ",\"folded\":" << prepared.stats().foldedInstructions
               << ",\"canonicalCoveredOperations\":"
               << prepared.stats().canonicalCoveredOperations
+              << ",\"traceFastPreparedOperations\":" << prepared.stats().traceFastInstructions
+              << ",\"preparedTraceSegments\":" << prepared.stats().preparedTraceSegments
               << ",\"canonicalInstructionCount\":"
               << representativeTelemetry.canonicalInstructions
+              << ",\"traceFastInstructionCount\":"
+              << representativeTelemetry.traceFastInstructions
               << ",\"dispatchlessInstructionCount\":"
               << representativeTelemetry.dispatchlessInstructions
               << ",\"replicatedInstructionCount\":"
               << representativeTelemetry.replicatedInstructions
+              << ",\"fallbackInstructionCount\":"
+              << representativeTelemetry.fallbackInstructions
               << ",\"branchCount\":" << branchCount
               << ",\"memoryOperationCount\":" << memoryOperationCount
               << ",\"runtimeFastOps\":" << runtimeFastOps
               << ",\"fallbackSegments\":" << representativeTelemetry.fallbackSegments
               << ",\"liveInMask\":" << canonicalLiveInMask
               << ",\"liveOutMask\":" << canonicalLiveOutMask
+              << ",\"traceFastSpeedupVsRegionFallback\":" << preparedSpeedup
+              << ",\"preparedThroughputFractionOfNative\":" << nativeFraction
               << ",\"timing\":["
               << "{\"tier\":\"replicated-8\",\"classification\":\"raw dynamic\",\"minNs\":"
               << replicatedTiming.timing.min << ",\"p50Ns\":" << replicatedTiming.timing.p50
               << ",\"p95Ns\":" << replicatedTiming.timing.p95 << ",\"p99Ns\":"
               << replicatedTiming.timing.p99 << ",\"maxNs\":" << replicatedTiming.timing.max
               << ",\"throughputMXIRs\":" << throughputFor(replicatedTiming, source.size()) << "},"
-              << "{\"tier\":\"hybrid prepared XEC\",\"classification\":\"raw dynamic\",\"minNs\":"
-              << hybridTiming.timing.min << ",\"p50Ns\":" << hybridTiming.timing.p50
-              << ",\"p95Ns\":" << hybridTiming.timing.p95 << ",\"p99Ns\":"
-              << hybridTiming.timing.p99 << ",\"maxNs\":" << hybridTiming.timing.max
-              << ",\"throughputMXIRs\":" << throughputFor(hybridTiming, source.size()) << "},"
+              << "{\"tier\":\"hybrid region fallback\",\"classification\":\"raw dynamic\",\"minNs\":"
+              << regionFallbackTiming.timing.min << ",\"p50Ns\":" << regionFallbackTiming.timing.p50
+              << ",\"p95Ns\":" << regionFallbackTiming.timing.p95 << ",\"p99Ns\":"
+              << regionFallbackTiming.timing.p99 << ",\"maxNs\":" << regionFallbackTiming.timing.max
+              << ",\"throughputMXIRs\":" << throughputFor(regionFallbackTiming, source.size()) << "},"
+              << "{\"tier\":\"prepared trace-fast XEC\",\"classification\":\"raw dynamic\",\"minNs\":"
+              << preparedTiming.timing.min << ",\"p50Ns\":" << preparedTiming.timing.p50
+              << ",\"p95Ns\":" << preparedTiming.timing.p95 << ",\"p99Ns\":"
+              << preparedTiming.timing.p99 << ",\"maxNs\":" << preparedTiming.timing.max
+              << ",\"throughputMXIRs\":" << throughputFor(preparedTiming, source.size()) << "},"
               << "{\"tier\":\"native-AOT reference\",\"classification\":\"equivalent\",\"minNs\":"
               << nativeTiming.timing.min << ",\"p50Ns\":" << nativeTiming.timing.p50
               << ",\"p95Ns\":" << nativeTiming.timing.p95 << ",\"p99Ns\":"
