@@ -96,8 +96,19 @@ struct XECCanonicalMacroLanePool::Impl {
 
     explicit Impl(XECCanonicalMacroLanePoolOptions value)
         : options(value) {
-        for (uint32_t index = 0; index < kXECCanonicalMacroLaneCount; ++index)
-            workers[index] = std::thread([this, index] { workerLoop(index); });
+        try {
+            for (uint32_t index = 0; index < kXECCanonicalMacroLaneCount; ++index)
+                workers[index] = std::thread([this, index] { workerLoop(index); });
+        } catch (...) {
+            stopping.store(true, std::memory_order_release);
+            generation.fetch_add(1, std::memory_order_release);
+            generation.notify_all();
+            for (auto& worker : workers) {
+                if (worker.joinable())
+                    worker.join();
+            }
+            throw;
+        }
     }
 
     ~Impl() {
@@ -275,7 +286,10 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
     impl_->generation.store(target, std::memory_order_release);
     impl_->generation.notify_all();
 
-    for (uint32_t lane = 0; lane < submissions.size(); ++lane)
+    // The global epoch wakes all four persistent workers. Waiting for all of
+    // them keeps payload/result storage quiescent before a subsequent dispatch,
+    // including the macro-x1/x2 cases where some workers carry an empty payload.
+    for (uint32_t lane = 0; lane < kXECCanonicalMacroLaneCount; ++lane)
         impl_->completionWait(lane, target);
 
     output.activeMacroLanes = static_cast<uint32_t>(submissions.size());
