@@ -39,6 +39,22 @@ void hashWord(uint64_t& hash, uint64_t value) noexcept {
             return false;
     }
 }
+
+[[nodiscard]] bool isScalarFP(XIROpcode opcode) noexcept {
+    switch (opcode) {
+        case XIROpcode::FPAdd32:
+        case XIROpcode::FPSub32:
+        case XIROpcode::FPMul32:
+        case XIROpcode::FPDiv32:
+        case XIROpcode::FPAdd64:
+        case XIROpcode::FPSub64:
+        case XIROpcode::FPMul64:
+        case XIROpcode::FPDiv64:
+            return true;
+        default:
+            return false;
+    }
+}
 }  // namespace
 
 XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noexcept {
@@ -55,6 +71,9 @@ XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noe
         case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); break;
+        case XIROpcode::FPAdd32: case XIROpcode::FPSub32: case XIROpcode::FPMul32: case XIROpcode::FPDiv32:
+        case XIROpcode::FPAdd64: case XIROpcode::FPSub64: case XIROpcode::FPMul64: case XIROpcode::FPDiv64:
+            read(instruction.source0); read(instruction.source1); write(instruction.destination); access.dataflowEligible = true; break;
         case XIROpcode::Load8: case XIROpcode::Load16: case XIROpcode::Load32: case XIROpcode::Load8Signed: case XIROpcode::Load16Signed: case XIROpcode::Load64:
             read(instruction.source0); write(instruction.destination); break;
         case XIROpcode::Store8: case XIROpcode::Store16: case XIROpcode::Store32: case XIROpcode::Store64:
@@ -86,7 +105,9 @@ XIRValidationResult validateXIR(std::span<const XIRInstruction> program) noexcep
         const auto& instruction = program[index]; const auto access = xirInstructionAccess(instruction);
         if (!access.validOpcode) return invalid(XIRValidationError::InvalidOpcode, index);
         if (!access.validRegisters) return invalid(XIRValidationError::InvalidRegister, index);
-        if (static_cast<XIROpcode>(instruction.opcode) == XIROpcode::BranchIf && instruction.immediate >= program.size()) return invalid(XIRValidationError::InvalidBranchTarget, index);
+        const auto opcode = static_cast<XIROpcode>(instruction.opcode);
+        if (opcode == XIROpcode::BranchIf && instruction.immediate >= program.size()) return invalid(XIRValidationError::InvalidBranchTarget, index);
+        if (isScalarFP(opcode) && instruction.immediate != 0U) return invalid(XIRValidationError::InvalidImmediate, index);
     }
     return {};
 }
@@ -108,6 +129,8 @@ XIREffect effectsForInstruction(const XIRInstruction& instruction) noexcept {
         case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
         case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
+        case XIROpcode::FPAdd32: case XIROpcode::FPSub32: case XIROpcode::FPMul32: case XIROpcode::FPDiv32:
+        case XIROpcode::FPAdd64: case XIROpcode::FPSub64: case XIROpcode::FPMul64: case XIROpcode::FPDiv64:
         case XIROpcode::CompareEqual:
             effects = effects | XIREffect::MayTrap; break;
         case XIROpcode::BranchIf: effects = effects | XIREffect::ControlFlow | XIREffect::MayTrap; break;
@@ -131,6 +154,8 @@ XIRProgramProfile analyzeXIR(std::span<const XIRInstruction> program) {
             switch (opcode) {
                 case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
                 case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+                case XIROpcode::FPAdd32: case XIROpcode::FPSub32: case XIROpcode::FPMul32: case XIROpcode::FPDiv32:
+                case XIROpcode::FPAdd64: case XIROpcode::FPSub64: case XIROpcode::FPMul64: case XIROpcode::FPDiv64:
                     ++profile.arithmeticOps; break;
                 case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
                 case XIROpcode::CompareEqual:
