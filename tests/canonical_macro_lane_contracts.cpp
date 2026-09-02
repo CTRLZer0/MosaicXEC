@@ -213,6 +213,29 @@ int main() {
         verifyDispatchWidth(result, width, *program, expected, packed);
     }
 
+    // Adaptive topology must be consumable without rebuilding the persistent
+    // pool. The default remains Vector4 while an individual dispatch can switch
+    // to the measured 3V+2S topology and then return to the default.
+    assert(adaptivePool.x8Mode() == XECCanonicalAOTX8Mode::Vector4);
+    prepareContexts(*program, memory, 7000U, initial, expected, packed);
+    auto topologySubmissions = submissionsFor(packed);
+    const auto hybridDispatch = adaptivePool.execute(
+        *program, canonical, aot, memory,
+        std::span<const XECCanonicalMacroLaneSubmission>(
+            topologySubmissions.data(), 3),
+        source.size(), XECCanonicalAOTX8Mode::HybridVector3Scalar2);
+    verifyDispatchWidth(hybridDispatch, 3, *program, expected, packed);
+    assert(adaptivePool.x8Mode() == XECCanonicalAOTX8Mode::Vector4);
+
+    prepareContexts(*program, memory, 7001U, initial, expected, packed);
+    topologySubmissions = submissionsFor(packed);
+    const auto backToDefault = adaptivePool.execute(
+        *program, canonical, aot, memory,
+        std::span<const XECCanonicalMacroLaneSubmission>(
+            topologySubmissions.data(), 3),
+        source.size());
+    verifyDispatchWidth(backToDefault, 3, *program, expected, packed);
+
     prepareContexts(*program, memory, 9999U, initial, expected, packed);
     auto submissions = submissionsFor(packed);
     const auto rejected = pool.execute(
