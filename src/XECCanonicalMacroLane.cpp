@@ -67,6 +67,7 @@ struct XECCanonicalMacroLanePool::Impl {
         uint64_t expectedContexts = 0;
         uint64_t expectedDynamicInstructions = 0;
         uint32_t contextCountPerBatch = 0;
+        XECCanonicalAOTX8Mode x8Mode = XECCanonicalAOTX8Mode::Vector4;
     };
 
     struct alignas(64) EpochSlot {
@@ -231,18 +232,17 @@ struct XECCanonicalMacroLanePool::Impl {
             !payload.states || payload.contextCountPerBatch == 0)
             return local;
 
-        for (size_t index = 0; index < payload.stateCount; ++index) {
-            XECVectorBatchState& state = payload.states[index];
-            const auto result = executor.executePreparedPackedBatch(
-                *payload.program, *payload.canonical, *payload.plan,
-                *payload.path, state);
-            if (!result.completed || !result.usedVectorBackend() ||
-                result.kernelCoveredInstructionsPerContext != payload.instructionBudget ||
-                result.contextCount != payload.contextCountPerBatch)
-                return local;
-        }
+        const auto result = executor.executePreparedPackedStream(
+            *payload.program, *payload.canonical, *payload.plan, *payload.path,
+            std::span<XECVectorBatchState>(payload.states, payload.stateCount),
+            payload.x8Mode);
+        if (!result.completed || !result.usedVectorBackend() ||
+            result.kernelCoveredInstructionsPerContext != payload.instructionBudget ||
+            result.contextCount != payload.contextCountPerBatch ||
+            result.completedBatches != payload.stateCount)
+            return local;
 
-        local.completedBatches = static_cast<uint64_t>(payload.stateCount);
+        local.completedBatches = result.completedBatches;
         local.dynamicInstructions = payload.expectedDynamicInstructions;
         local.contexts = payload.expectedContexts;
         local.vectorBatches = static_cast<uint32_t>(payload.stateCount);
@@ -307,6 +307,10 @@ XECCanonicalMacroLaneWaitMode XECCanonicalMacroLanePool::waitMode() const noexce
     return impl_->options.waitMode;
 }
 
+XECCanonicalAOTX8Mode XECCanonicalMacroLanePool::x8Mode() const noexcept {
+    return impl_->options.x8Mode;
+}
+
 XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
     const XECCompiledProgram& program,
     const XECCanonicalKernelPlan& canonical,
@@ -330,15 +334,6 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
         ~DispatchGuard() { flag.clear(std::memory_order_release); }
     } guard{impl_->dispatching};
 
-    // Spin mode is adaptive to the requested width: only workers that actually
-    // own a peer lane remain active between epochs. Others park and stop
-    // competing for CPU resources until a wider dispatch needs them.
-    for (uint32_t worker = 0;
-         worker < kXECCanonicalMacroLanePersistentWorkerCount; ++worker) {
-        const bool active = (worker + 1U) < submissions.size();
-        impl_->spinEnabled[worker].store(active, std::memory_order_release);
-    }
-
     std::array<bool, kAdmissionPathCacheEntries> pinnedPaths{};
     for (size_t logicalLane = 0; logicalLane < submissions.size(); ++logicalLane) {
         impl_->laneResults[logicalLane].value = {};
@@ -351,7 +346,9 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
 
         const XECVectorBatchState& first = submission.states[0];
         if (!first.validContextCount() ||
-            first.status[0] != static_cast<uint32_t>(XECStatus::Running)) {
+            first.status[0] != static_cast<uint32_t>(XECStatus::Running) ||
+            (impl_->options.x8Mode != XECCanonicalAOTX8Mode::Vector4 &&
+             first.contextCount != kXECVectorBatchMaxContexts)) {
             output.status = XECCanonicalMacroLaneDispatchStatus::NonCanonicalWork;
             return output;
         }
@@ -398,7 +395,16 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
             .expectedContexts = expectedContexts,
             .expectedDynamicInstructions = expectedDynamicInstructions,
             .contextCountPerBatch = contextCount,
+            .x8Mode = impl_->options.x8Mode,
         };
+    }
+
+    // Activate spin only after all submissions are admitted. Rejected work never
+    // leaves a peer consuming scheduler/power budget. Inactive peers stay parked.
+    for (uint32_t worker = 0;
+         worker < kXECCanonicalMacroLanePersistentWorkerCount; ++worker) {
+        const bool active = (worker + 1U) < submissions.size();
+        impl_->spinEnabled[worker].store(active, std::memory_order_release);
     }
 
     XECCanonicalAOTCPUExecutor inlineExecutor;
