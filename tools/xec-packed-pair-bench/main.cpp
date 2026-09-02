@@ -17,14 +17,17 @@
 #include <mosaic/exec/XECExecutionPlanCache.h>
 #include <mosaic/exec/XECReplicatedExecutor.h>
 #include <mosaic/exec/XECSIMDExecutor.h>
+#include <mosaic/exec/XECVectorBackend.h>
 #include <mosaic/exec/XECVectorState.h>
 
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace mosaic::exec;
 
-volatile uint64_t gChecksum = 0;
+volatile uint64_t gSink = 0;
 constexpr uint32_t kResidentExecutionsPerSample = 64;
+constexpr uint64_t kHashOffset = 1469598103934665603ULL;
+constexpr uint64_t kHashPrime = 1099511628211ULL;
 
 struct Distribution {
     double minimum = 0;
@@ -33,6 +36,52 @@ struct Distribution {
     double p99 = 0;
     double maximum = 0;
 };
+struct BenchmarkResult { Distribution timing; uint64_t checksum = 0; };
+struct StrictState { uint64_t r0 = 0; uint64_t r1 = 0; };
+struct PairState { StrictState lane0; StrictState lane1; };
+
+[[nodiscard]] uint64_t mixChecksum(uint64_t hash, uint64_t value) noexcept {
+    value ^= value >> 33U;
+    value *= 0xff51afd7ed558ccdULL;
+    value ^= value >> 33U;
+    return (hash ^ value) * kHashPrime;
+}
+
+[[nodiscard]] StrictState executeReferenceStrict(StrictState state) noexcept {
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint64_t r2 = state.r0 + state.r1;
+        const uint64_t r3 = r2 ^ state.r1;
+        const uint64_t r4 = r3 << (state.r1 & 63U);
+        const uint64_t r5 = r4 | r2;
+        const uint64_t r6 = r5 - state.r1;
+        const uint64_t r7 = r6 & state.r0;
+        state.r0 = r7 + r2;
+        state.r1 ^= state.r0;
+    }
+    return state;
+}
+
+[[nodiscard]] PairState initialPair(uint64_t seed) noexcept {
+    return {
+        .lane0 = {3 + seed, 5 + seed * 17U},
+        .lane1 = {0x10003U + seed, 0x20005U + seed * 19U},
+    };
+}
+
+void restartReference(PairState& state, uint32_t iteration) noexcept {
+    state.lane0.r0 ^= 0x9e3779b97f4a7c15ULL + iteration;
+    state.lane0.r1 += 0x100000001b3ULL + iteration;
+    state.lane1.r0 ^= 0xc2b2ae3d27d4eb4fULL + iteration;
+    state.lane1.r1 += 0x165667b19e3779f9ULL + iteration;
+}
+
+[[nodiscard]] uint64_t pairChecksum(const PairState& state, uint64_t tag = 0) noexcept {
+    uint64_t hash = mixChecksum(kHashOffset, state.lane0.r0);
+    hash = mixChecksum(hash, state.lane0.r1);
+    hash = mixChecksum(hash, state.lane1.r0);
+    hash = mixChecksum(hash, state.lane1.r1);
+    return mixChecksum(hash, tag);
+}
 
 XIRInstruction op(XIROpcode code, uint32_t d = 0, uint32_t a = 0, uint32_t b = 0) {
     return {static_cast<uint32_t>(code), d, a, b, 0};
@@ -87,23 +136,52 @@ Distribution summarize(std::vector<uint64_t> values, uint32_t divisor = 1) {
 }
 
 template <typename Run>
-Distribution benchmark(size_t warmups, size_t samples, Run&& run,
-                       uint32_t timedExecutions = 1) {
+BenchmarkResult benchmark(size_t warmups, size_t samples, Run&& run,
+                          uint32_t timedExecutions = 1) {
     std::vector<uint64_t> timings;
     timings.reserve(samples);
-    for (size_t i = 0; i < warmups; ++i) gChecksum ^= run(i);
+    for (size_t i = 0; i < warmups; ++i)
+        gSink = mixChecksum(gSink, run(i) ^ static_cast<uint64_t>(i));
+
+    uint64_t checksum = kHashOffset;
     for (size_t i = 0; i < samples; ++i) {
         const auto start = Clock::now();
-        const uint64_t checksum = run(i + warmups);
+        const uint64_t sampleChecksum = run(i + warmups);
         const auto end = Clock::now();
-        gChecksum ^= checksum;
+        checksum = mixChecksum(checksum, sampleChecksum ^ static_cast<uint64_t>(i));
+        gSink = mixChecksum(gSink, sampleChecksum + static_cast<uint64_t>(i));
         timings.push_back(elapsed(start, end));
     }
-    return summarize(std::move(timings), timedExecutions);
+    return {.timing = summarize(std::move(timings), timedExecutions), .checksum = checksum};
 }
 
-void print(const char* name, const Distribution& d, uint64_t rawXIRPerExecution,
-           uint32_t timedExecutions = 1) {
+template <typename Prepare, typename Run>
+BenchmarkResult benchmarkPrepared(size_t warmups, size_t samples,
+                                  Prepare&& prepare, Run&& run,
+                                  uint32_t timedExecutions) {
+    std::vector<uint64_t> timings;
+    timings.reserve(samples);
+    for (size_t i = 0; i < warmups; ++i) {
+        prepare(i);
+        gSink = mixChecksum(gSink, run() ^ static_cast<uint64_t>(i));
+    }
+
+    uint64_t checksum = kHashOffset;
+    for (size_t i = 0; i < samples; ++i) {
+        prepare(i + warmups);  // Explicitly outside the timed section.
+        const auto start = Clock::now();
+        const uint64_t sampleChecksum = run();
+        const auto end = Clock::now();
+        checksum = mixChecksum(checksum, sampleChecksum ^ static_cast<uint64_t>(i));
+        gSink = mixChecksum(gSink, sampleChecksum + static_cast<uint64_t>(i));
+        timings.push_back(elapsed(start, end));
+    }
+    return {.timing = summarize(std::move(timings), timedExecutions), .checksum = checksum};
+}
+
+void print(const char* name, const BenchmarkResult& result,
+           uint64_t rawXIRPerExecution, uint32_t timedExecutions = 1) {
+    const Distribution& d = result.timing;
     const double throughput = d.p50 == 0.0
         ? 0.0 : static_cast<double>(rawXIRPerExecution) * 1000.0 / d.p50;
     std::cout << std::left << std::setw(34) << name
@@ -116,15 +194,14 @@ void print(const char* name, const Distribution& d, uint64_t rawXIRPerExecution,
 
 void initializePacked(XECVectorMachineState2& state, uint64_t seed) {
     state = {};
-    state.registers[0][0] = 3 + seed;
-    state.registers[1][0] = 5 + seed * 17U;
-    state.registers[0][1] = 0x10003U + seed;
-    state.registers[1][1] = 0x20005U + seed * 19U;
+    const PairState initial = initialPair(seed);
+    state.registers[0][0] = initial.lane0.r0;
+    state.registers[1][0] = initial.lane0.r1;
+    state.registers[0][1] = initial.lane1.r0;
+    state.registers[1][1] = initial.lane1.r1;
 }
 
 void restartPacked(XECVectorMachineState2& state, uint32_t iteration) {
-    // Keep the previous outputs as the next inputs but perturb both lanes so the
-    // repeated hot-region benchmark cannot converge to a reusable constant state.
     state.registers[0][0] ^= 0x9e3779b97f4a7c15ULL + iteration;
     state.registers[1][0] += 0x100000001b3ULL + iteration;
     state.registers[0][1] ^= 0xc2b2ae3d27d4eb4fULL + iteration;
@@ -137,9 +214,46 @@ void restartPacked(XECVectorMachineState2& state, uint32_t iteration) {
     }
 }
 
-uint64_t packedChecksum(const XECVectorMachineState2& state) {
-    return state.registers[0][0] ^ state.registers[1][0] ^
-           state.registers[0][1] ^ state.registers[1][1];
+[[nodiscard]] PairState livePair(const XECVectorMachineState2& state) noexcept {
+    return {
+        .lane0 = {state.registers[0][0], state.registers[1][0]},
+        .lane1 = {state.registers[0][1], state.registers[1][1]},
+    };
+}
+
+[[nodiscard]] uint64_t referenceSingleSample(size_t sample) noexcept {
+    PairState state = initialPair(sample);
+    state.lane0 = executeReferenceStrict(state.lane0);
+    state.lane1 = executeReferenceStrict(state.lane1);
+    return pairChecksum(state);
+}
+
+[[nodiscard]] uint64_t referenceResidentSample(size_t sample) noexcept {
+    PairState state = initialPair(sample * kResidentExecutionsPerSample);
+    uint64_t checksum = kHashOffset;
+    for (uint32_t iteration = 0; iteration < kResidentExecutionsPerSample; ++iteration) {
+        if (iteration != 0) restartReference(state, iteration);
+        state.lane0 = executeReferenceStrict(state.lane0);
+        state.lane1 = executeReferenceStrict(state.lane1);
+        checksum = mixChecksum(checksum, pairChecksum(state, iteration));
+    }
+    return checksum;
+}
+
+[[nodiscard]] uint64_t expectedChecksum(size_t warmups, size_t samples, bool resident) noexcept {
+    uint64_t checksum = kHashOffset;
+    for (size_t i = 0; i < samples; ++i) {
+        const size_t sample = i + warmups;
+        const uint64_t sampleChecksum = resident
+            ? referenceResidentSample(sample) : referenceSingleSample(sample);
+        checksum = mixChecksum(checksum, sampleChecksum ^ static_cast<uint64_t>(i));
+    }
+    return checksum;
+}
+
+[[nodiscard]] bool samePair(const PairState& a, const PairState& b) noexcept {
+    return a.lane0.r0 == b.lane0.r0 && a.lane0.r1 == b.lane0.r1 &&
+           a.lane1.r0 == b.lane1.r0 && a.lane1.r1 == b.lane1.r1;
 }
 
 }  // namespace
@@ -169,8 +283,14 @@ int main(int argc, char** argv) {
         !buildXECCanonicalAOTPlan(*compiled, canonical, canonicalAOT, diagnostic)) {
         std::cerr << diagnostic << '\n'; return 3;
     }
-    if (canonicalAOT.enabledRegions != 1 || canonicalAOT.coveredOperations != program.size()) {
+    if (canonicalAOT.enabledRegions != 1 || canonicalAOT.coveredOperations != program.size() ||
+        canonicalAOT.regions[0].kind != XECCanonicalAOTKernelKind::Recurrence8) {
         std::cerr << "strict recurrence is not fully covered by canonical AOT kernel\n"; return 4;
+    }
+
+    const auto capabilities = xecVectorCapabilities();
+    if (capabilities.backend != XECVectorBackend::NEON128 || capabilities.lanes64 != 2) {
+        std::cerr << "packed-pair benchmark requires active NEON128 x2 backend\n"; return 5;
     }
 
     std::array<std::byte, 1> memory{};
@@ -178,64 +298,159 @@ int main(int argc, char** argv) {
     XECSIMDCPUExecutor simd;
     XECCanonicalAOTCPUExecutor canonicalExecutor;
 
+    // Independent semantic/backend validation before timing.
+    for (uint64_t seed : {0ULL, 1ULL, 0x123456789ULL, 0xfedcba987ULL}) {
+        PairState expected = initialPair(seed);
+        expected.lane0 = executeReferenceStrict(expected.lane0);
+        expected.lane1 = executeReferenceStrict(expected.lane1);
+
+        XECMachineState first{};
+        XECMachineState second{};
+        const PairState initial = initialPair(seed);
+        first.registers[0] = initial.lane0.r0; first.registers[1] = initial.lane0.r1;
+        second.registers[0] = initial.lane1.r0; second.registers[1] = initial.lane1.r1;
+        const auto pairResult = simd.executePair(*compiled, memory, first, second, program.size());
+        const PairState convenienceActual{{first.registers[0], first.registers[1]},
+                                          {second.registers[0], second.registers[1]}};
+        if (!samePair(expected, convenienceActual) ||
+            pairResult.backend != XECVectorBackend::NEON128 ||
+            pairResult.vectorizedInstructionsPerContext != program.size()) {
+            std::cerr << "NEON convenience semantic/backend validation failed\n"; return 6;
+        }
+
+        XECVectorMachineState2 packed{};
+        initializePacked(packed, seed);
+        const auto packedResult = simd.executePackedPair(*compiled, memory, packed, program.size());
+        if (!samePair(expected, livePair(packed)) ||
+            packedResult.backend != XECVectorBackend::NEON128 ||
+            packedResult.vectorizedInstructionsPerContext != program.size()) {
+            std::cerr << "persistent SoA semantic/backend validation failed\n"; return 7;
+        }
+
+        initializePacked(packed, seed);
+        const auto canonicalResult = canonicalExecutor.executePackedPair(
+            *compiled, canonical, canonicalAOT, memory, packed, program.size());
+        if (!samePair(expected, livePair(packed)) ||
+            canonicalResult.backend != XECVectorBackend::NEON128 ||
+            canonicalResult.kernelCoveredInstructionsPerContext != program.size()) {
+            std::cerr << "canonical AOT NEON semantic/backend validation failed\n"; return 8;
+        }
+    }
+
     const auto scalarTwoContexts = benchmark(warmups, samples, [&](size_t i) {
-        XECMachineState first{}; first.registers[0] = 3 + i; first.registers[1] = 5 + i * 17U;
-        XECMachineState second{}; second.registers[0] = 0x10003U + i; second.registers[1] = 0x20005U + i * 19U;
+        const PairState initial = initialPair(i);
+        XECMachineState first{};
+        first.registers[0] = initial.lane0.r0; first.registers[1] = initial.lane0.r1;
+        XECMachineState second{};
+        second.registers[0] = initial.lane1.r0; second.registers[1] = initial.lane1.r1;
         const auto a = replicated.execute(*compiled, memory, first, program.size());
         const auto b = replicated.execute(*compiled, memory, second, program.size());
-        if (a.status != XECStatus::BudgetExhausted || b.status != XECStatus::BudgetExhausted) std::abort();
-        return first.registers[0] ^ first.registers[1] ^ second.registers[0] ^ second.registers[1];
+        if (a.status != XECStatus::BudgetExhausted || b.status != XECStatus::BudgetExhausted)
+            std::abort();
+        return pairChecksum({{first.registers[0], first.registers[1]},
+                             {second.registers[0], second.registers[1]}});
     });
 
     const auto conveniencePair = benchmark(warmups, samples, [&](size_t i) {
-        XECMachineState first{}; first.registers[0] = 3 + i; first.registers[1] = 5 + i * 17U;
-        XECMachineState second{}; second.registers[0] = 0x10003U + i; second.registers[1] = 0x20005U + i * 19U;
+        const PairState initial = initialPair(i);
+        XECMachineState first{};
+        first.registers[0] = initial.lane0.r0; first.registers[1] = initial.lane0.r1;
+        XECMachineState second{};
+        second.registers[0] = initial.lane1.r0; second.registers[1] = initial.lane1.r1;
         const auto result = simd.executePair(*compiled, memory, first, second, program.size());
-        if (result.first.status != XECStatus::BudgetExhausted || result.second.status != XECStatus::BudgetExhausted) std::abort();
-        return first.registers[0] ^ first.registers[1] ^ second.registers[0] ^ second.registers[1];
+        if (result.first.status != XECStatus::BudgetExhausted ||
+            result.second.status != XECStatus::BudgetExhausted ||
+            result.backend != XECVectorBackend::NEON128 ||
+            result.vectorizedInstructionsPerContext != program.size()) std::abort();
+        return pairChecksum({{first.registers[0], first.registers[1]},
+                             {second.registers[0], second.registers[1]}});
     });
 
     const auto persistentPacked = benchmark(warmups, samples, [&](size_t i) {
-        XECVectorMachineState2 state{}; initializePacked(state, i);
+        XECVectorMachineState2 state{};
+        initializePacked(state, i);
         const auto result = simd.executePackedPair(*compiled, memory, state, program.size());
-        if (result.status[0] != XECStatus::BudgetExhausted || result.status[1] != XECStatus::BudgetExhausted) std::abort();
-        return packedChecksum(state);
+        if (result.status[0] != XECStatus::BudgetExhausted ||
+            result.status[1] != XECStatus::BudgetExhausted ||
+            result.backend != XECVectorBackend::NEON128 ||
+            result.vectorizedInstructionsPerContext != program.size()) std::abort();
+        return pairChecksum(livePair(state));
     });
 
     const auto canonicalPacked = benchmark(warmups, samples, [&](size_t i) {
-        XECVectorMachineState2 state{}; initializePacked(state, i);
+        XECVectorMachineState2 state{};
+        initializePacked(state, i);
         const auto result = canonicalExecutor.executePackedPair(
             *compiled, canonical, canonicalAOT, memory, state, program.size());
-        if (result.status[0] != XECStatus::BudgetExhausted || result.status[1] != XECStatus::BudgetExhausted ||
+        if (result.status[0] != XECStatus::BudgetExhausted ||
+            result.status[1] != XECStatus::BudgetExhausted ||
+            result.backend != XECVectorBackend::NEON128 ||
             result.kernelCoveredInstructionsPerContext != program.size()) std::abort();
-        return packedChecksum(state);
+        return pairChecksum(livePair(state));
     });
 
-    const auto residentPacked = benchmark(warmups, samples, [&](size_t sample) {
-        XECVectorMachineState2 state{}; initializePacked(state, sample * kResidentExecutionsPerSample);
-        uint64_t checksum = 0;
-        for (uint32_t iteration = 0; iteration < kResidentExecutionsPerSample; ++iteration) {
-            if (iteration != 0) restartPacked(state, iteration);
-            const auto result = simd.executePackedPair(*compiled, memory, state, program.size());
-            if (result.status[0] != XECStatus::BudgetExhausted || result.status[1] != XECStatus::BudgetExhausted) std::abort();
-            checksum ^= packedChecksum(state) + iteration;
-        }
-        return checksum;
-    }, kResidentExecutionsPerSample);
+    XECVectorMachineState2 residentState{};
+    size_t residentSample = 0;
+    const auto residentPacked = benchmarkPrepared(
+        warmups, samples,
+        [&](size_t sample) {
+            residentSample = sample;
+            initializePacked(residentState, sample * kResidentExecutionsPerSample);
+        },
+        [&]() {
+            uint64_t checksum = kHashOffset;
+            for (uint32_t iteration = 0; iteration < kResidentExecutionsPerSample; ++iteration) {
+                if (iteration != 0) restartPacked(residentState, iteration);
+                const auto result = simd.executePackedPair(
+                    *compiled, memory, residentState, program.size());
+                if (result.status[0] != XECStatus::BudgetExhausted ||
+                    result.status[1] != XECStatus::BudgetExhausted ||
+                    result.backend != XECVectorBackend::NEON128 ||
+                    result.vectorizedInstructionsPerContext != program.size()) std::abort();
+                checksum = mixChecksum(checksum, pairChecksum(livePair(residentState), iteration));
+            }
+            gSink = mixChecksum(gSink, residentSample);
+            return checksum;
+        }, kResidentExecutionsPerSample);
 
-    const auto residentCanonical = benchmark(warmups, samples, [&](size_t sample) {
-        XECVectorMachineState2 state{}; initializePacked(state, sample * kResidentExecutionsPerSample);
-        uint64_t checksum = 0;
-        for (uint32_t iteration = 0; iteration < kResidentExecutionsPerSample; ++iteration) {
-            if (iteration != 0) restartPacked(state, iteration);
-            const auto result = canonicalExecutor.executePackedPair(
-                *compiled, canonical, canonicalAOT, memory, state, program.size());
-            if (result.status[0] != XECStatus::BudgetExhausted || result.status[1] != XECStatus::BudgetExhausted ||
-                result.kernelCoveredInstructionsPerContext != program.size()) std::abort();
-            checksum ^= packedChecksum(state) + iteration;
-        }
-        return checksum;
-    }, kResidentExecutionsPerSample);
+    XECVectorMachineState2 residentCanonicalState{};
+    size_t residentCanonicalSample = 0;
+    const auto residentCanonical = benchmarkPrepared(
+        warmups, samples,
+        [&](size_t sample) {
+            residentCanonicalSample = sample;
+            initializePacked(residentCanonicalState, sample * kResidentExecutionsPerSample);
+        },
+        [&]() {
+            uint64_t checksum = kHashOffset;
+            for (uint32_t iteration = 0; iteration < kResidentExecutionsPerSample; ++iteration) {
+                if (iteration != 0) restartPacked(residentCanonicalState, iteration);
+                const auto result = canonicalExecutor.executePackedPair(
+                    *compiled, canonical, canonicalAOT, memory,
+                    residentCanonicalState, program.size());
+                if (result.status[0] != XECStatus::BudgetExhausted ||
+                    result.status[1] != XECStatus::BudgetExhausted ||
+                    result.backend != XECVectorBackend::NEON128 ||
+                    result.kernelCoveredInstructionsPerContext != program.size()) std::abort();
+                checksum = mixChecksum(
+                    checksum, pairChecksum(livePair(residentCanonicalState), iteration));
+            }
+            gSink = mixChecksum(gSink, residentCanonicalSample);
+            return checksum;
+        }, kResidentExecutionsPerSample);
+
+    const uint64_t expectedSingle = expectedChecksum(warmups, samples, false);
+    const uint64_t expectedResident = expectedChecksum(warmups, samples, true);
+    const bool checksumValid =
+        scalarTwoContexts.checksum == expectedSingle &&
+        conveniencePair.checksum == expectedSingle &&
+        persistentPacked.checksum == expectedSingle &&
+        canonicalPacked.checksum == expectedSingle &&
+        residentPacked.checksum == expectedResident &&
+        residentCanonical.checksum == expectedResident;
+    if (!checksumValid) {
+        std::cerr << "packed-pair measured checksum validation failed\n"; return 9;
+    }
 
     constexpr uint64_t aggregateXIR = 256U * 2U;
     std::cout << "MosaicXEC strict packed-pair benchmark"
@@ -247,6 +462,9 @@ int main(int argc, char** argv) {
     std::cout << "fastOps=" << compiled->fastOperations.size()
               << " elided=" << compiled->elidedInstructionCount
               << " folded=" << compiled->foldedInstructionCount << '\n';
+    std::cout << "validation semanticCrossCheck=true checksumValidation=true"
+              << " backend=NEON128 lanes64=2 fallbackCount=0 valid=true"
+              << " residentInitialSetupTimed=false residentRestartTimed=true\n";
     std::cout << std::left << std::setw(34) << "tier"
               << std::right << std::setw(10) << "exec/sample" << std::setw(12) << "min ns"
               << std::setw(12) << "p50 ns" << std::setw(12) << "p95 ns"
@@ -258,6 +476,8 @@ int main(int argc, char** argv) {
     print("canonical AOT NEON x2", canonicalPacked, aggregateXIR);
     print("resident SoA NEON x2", residentPacked, aggregateXIR, kResidentExecutionsPerSample);
     print("resident canonical AOT x2", residentCanonical, aggregateXIR, kResidentExecutionsPerSample);
-    std::cout << "checksum=" << gChecksum << '\n';
+    std::cout << "nonresidentChecksum=" << expectedSingle
+              << " residentChecksum=" << expectedResident
+              << " sink=" << gSink << '\n';
     return 0;
 }
