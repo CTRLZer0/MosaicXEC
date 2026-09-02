@@ -154,8 +154,12 @@ void exportExecutionTelemetry(const XECPreparedExecutionTelemetry& source,
     *destination = {
         .tier = static_cast<uint8_t>(source.tier),
         .canonical_instructions = source.canonicalInstructions,
+        .dispatchless_instructions = source.dispatchlessInstructions,
+        .replicated_instructions = source.replicatedInstructions,
         .fallback_instructions = source.fallbackInstructions,
         .canonical_entries = source.canonicalEntries,
+        .dispatchless_entries = source.dispatchlessEntries,
+        .replicated_entries = source.replicatedEntries,
         .fallback_segments = source.fallbackSegments,
     };
 }
