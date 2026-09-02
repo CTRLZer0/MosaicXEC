@@ -34,6 +34,24 @@ enum class XIROpcode : uint32_t {
     CompareEqual,
     BranchIf,
     Halt,
+
+    // Guest-neutral scalar primitives appended after the original ABI range so
+    // existing opcode numbers remain stable for persisted XIR artifacts.
+    Load8,
+    Load16,
+    Load32,
+    Load8Signed,
+    Load16Signed,
+    Store8,
+    Store16,
+    Store32,
+    Multiply,
+    ShiftRightArithmetic,
+    RotateRight32,
+    SetEqual,
+    SetNotEqual,
+    SetLessUnsigned,
+    SetLessSigned,
 };
 
 struct XIRInstruction {
