@@ -259,6 +259,7 @@ int main(int argc, char** argv) {
              .enableCanonicalAOT = true,
              .enableDispatchlessWaves = true,
              .enablePreparedTraceFastPath = false,
+             .enableTraceRegisterResidency = true,
              .fallbackSliceInstructions = 32}) ||
         !engine.prepare(
             source, prepared, diagnostic,
@@ -266,6 +267,7 @@ int main(int argc, char** argv) {
              .enableCanonicalAOT = true,
              .enableDispatchlessWaves = true,
              .enablePreparedTraceFastPath = true,
+             .enableTraceRegisterResidency = true,
              .fallbackSliceInstructions = 32})) {
         std::cerr << diagnostic << '\n';
         return 2;
@@ -313,6 +315,8 @@ int main(int argc, char** argv) {
             telemetry.fallbackInstructions != 0 ||
             telemetry.replicatedInstructions != 0 ||
             telemetry.dispatchlessInstructions != 0 ||
+            telemetry.residentRegisterMask != 0x3U ||
+            telemetry.residentFlushes != 1 ||
             telemetry.tier != XECPreparedExecutionTier::Hybrid) {
             std::cerr << "mixed trace semantic/coverage validation failed"
                       << " replicatedStatus=" << static_cast<uint32_t>(a.status)
@@ -323,6 +327,8 @@ int main(int argc, char** argv) {
                       << " canonical=" << telemetry.canonicalInstructions
                       << " traceFast=" << telemetry.traceFastInstructions
                       << " fallback=" << telemetry.fallbackInstructions
+                      << " residentMask=0x" << std::hex << telemetry.residentRegisterMask
+                      << std::dec << " residentFlushes=" << telemetry.residentFlushes
                       << " regionFallback=" << fallbackTelemetry.fallbackInstructions
                       << '\n';
             return 4;
@@ -331,6 +337,9 @@ int main(int argc, char** argv) {
         representativeFallbackTelemetry = fallbackTelemetry;
     }
 
+    // Timed sections intentionally omit execution telemetry. The representative
+    // runs above validate exact tier counts; production runtimes may sample
+    // telemetry outside the hot path instead of paying counter writes per call.
     const auto replicatedTiming = benchmark(warmups, samples, [&](size_t sample) {
         uint64_t hash = kHashOffset;
         for (uint32_t execution = 0; execution < kExecutionsPerSample; ++execution) {
@@ -353,12 +362,9 @@ int main(int argc, char** argv) {
             XECMachineState state{};
             initialize(state, seed);
             std::array<std::byte, 8> memory{};
-            XECPreparedExecutionTelemetry telemetry;
             const auto result = engine.execute(
-                regionFallback, memory, state, source.size(), &telemetry);
-            if (result.status != XECStatus::Halted ||
-                telemetry.canonicalInstructions != 240 ||
-                telemetry.fallbackInstructions != 16) std::abort();
+                regionFallback, memory, state, source.size(), nullptr);
+            if (result.status != XECStatus::Halted) std::abort();
             hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
         }
         return hash;
@@ -371,13 +377,9 @@ int main(int argc, char** argv) {
             XECMachineState state{};
             initialize(state, seed);
             std::array<std::byte, 8> memory{};
-            XECPreparedExecutionTelemetry telemetry;
             const auto result = engine.execute(
-                prepared, memory, state, source.size(), &telemetry);
-            if (result.status != XECStatus::Halted ||
-                telemetry.canonicalInstructions != 240 ||
-                telemetry.traceFastInstructions != 16 ||
-                telemetry.fallbackInstructions != 0) std::abort();
+                prepared, memory, state, source.size(), nullptr);
+            if (result.status != XECStatus::Halted) std::abort();
             hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
         }
         return hash;
@@ -432,6 +434,8 @@ int main(int argc, char** argv) {
               << " preparedFastCoveragePercent=" << preparedCoverage
               << " traceFastXIR=" << prepared.stats().traceFastInstructions
               << " preparedSegments=" << prepared.stats().preparedTraceSegments
+              << " residentRegisterMask=0x" << std::hex
+              << prepared.stats().traceResidentRegisterMask << std::dec
               << " exec/sample=" << kExecutionsPerSample
               << " warmups=" << warmups << " samples=" << samples << '\n';
     std::cout << "canonicalPlanCoveragePercent=" << coverage.aotCoverage() * 100.0
@@ -447,6 +451,7 @@ int main(int argc, char** argv) {
               << " replicatedInstructions=" << representativeTelemetry.replicatedInstructions
               << " fallbackInstructions=" << representativeTelemetry.fallbackInstructions
               << " regionFallbackInstructions=" << representativeFallbackTelemetry.fallbackInstructions
+              << " residentFlushes=" << representativeTelemetry.residentFlushes
               << " fallbackSegments=" << representativeTelemetry.fallbackSegments
               << " branchCount=" << branchCount
               << " memoryOperationCount=" << memoryOperationCount
@@ -454,6 +459,7 @@ int main(int argc, char** argv) {
               << " liveOutMask=0x" << canonicalLiveOutMask << std::dec
               << " checksumValidation=" << (checksumsValid ? "true" : "false") << '\n';
     std::cout << "semanticCrossCheck=" << (checksumsValid ? "true" : "false")
+              << " timedTelemetry=false"
               << " compiler=" << __VERSION__
               << " buildConfiguration=" << MOSAICXEC_BUILD_CONFIGURATION
               << " thinLTO=" << (MOSAICXEC_THINLTO ? "true" : "false")
@@ -491,6 +497,8 @@ int main(int argc, char** argv) {
               << prepared.stats().canonicalCoveredOperations
               << ",\"traceFastPreparedOperations\":" << prepared.stats().traceFastInstructions
               << ",\"preparedTraceSegments\":" << prepared.stats().preparedTraceSegments
+              << ",\"traceResidentRegisterMask\":"
+              << prepared.stats().traceResidentRegisterMask
               << ",\"canonicalInstructionCount\":"
               << representativeTelemetry.canonicalInstructions
               << ",\"traceFastInstructionCount\":"
@@ -501,12 +509,14 @@ int main(int argc, char** argv) {
               << representativeTelemetry.replicatedInstructions
               << ",\"fallbackInstructionCount\":"
               << representativeTelemetry.fallbackInstructions
+              << ",\"residentFlushes\":" << representativeTelemetry.residentFlushes
               << ",\"branchCount\":" << branchCount
               << ",\"memoryOperationCount\":" << memoryOperationCount
               << ",\"runtimeFastOps\":" << runtimeFastOps
               << ",\"fallbackSegments\":" << representativeTelemetry.fallbackSegments
               << ",\"liveInMask\":" << canonicalLiveInMask
               << ",\"liveOutMask\":" << canonicalLiveOutMask
+              << ",\"timedTelemetry\":false"
               << ",\"traceFastSpeedupVsRegionFallback\":" << preparedSpeedup
               << ",\"preparedThroughputFractionOfNative\":" << nativeFraction
               << ",\"timing\":["
