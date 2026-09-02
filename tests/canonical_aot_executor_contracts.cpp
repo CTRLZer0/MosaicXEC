@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -58,6 +59,20 @@ int main() {
     assert(aot.coveredOperations == source.size());
     assert(aot.regions[0].kind == XECCanonicalAOTKernelKind::Recurrence8);
     assert(aot.regions[0].repetitionCount == 32);
+
+    XECCanonicalAOTBatchPath preparedPath;
+    assert(buildXECCanonicalAOTBatchPath(
+        *program, canonical, aot, 0, source.size(), preparedPath, diagnostic));
+    assert(preparedPath.valid());
+    assert(preparedPath.startPC() == 0);
+    assert(preparedPath.endPC() == source.size());
+    assert(preparedPath.instructionBudget() == source.size());
+    assert(preparedPath.regionCount() == 1);
+
+    XECCanonicalAOTBatchPath partialPath;
+    assert(!buildXECCanonicalAOTBatchPath(
+        *program, canonical, aot, 0, 17, partialPath, diagnostic));
+    assert(!partialPath.valid());
 
     std::array<std::byte, 1> memory{};
     XECReplicatedCPUExecutor replicated;
@@ -155,6 +170,44 @@ int main() {
         assert(batchActual[lane].programCounter == batchExpected[lane].programCounter);
         assert(batchActual[lane].steps == batchExpected[lane].steps);
     }
+
+    // The exact prepared path produces the same x8 state without re-running the
+    // generic region admission/fallback machinery. On non-NEON hosts it fails
+    // closed rather than falling back.
+    XECVectorBatchState preparedBatch{};
+    assert(packXECVectorBatchState(batchInput, preparedBatch));
+    const auto preparedResult = executor.executePreparedPackedBatch(
+        *program, canonical, aot, preparedPath, preparedBatch);
+    if (xecVectorCapabilities().backend == XECVectorBackend::NEON128) {
+        assert(preparedResult.completed);
+        assert(preparedResult.usedVectorBackend());
+        assert(preparedResult.contextCount == 8);
+        assert(preparedResult.vectorCount == 4);
+        assert(preparedResult.kernelCoveredInstructionsPerContext == source.size());
+        std::array<XECMachineState, 8> preparedActual{};
+        assert(unpackXECVectorBatchState(preparedBatch, preparedActual));
+        for (uint32_t lane = 0; lane < preparedActual.size(); ++lane) {
+            assert(preparedActual[lane].registers[0] == batchExpected[lane].registers[0]);
+            assert(preparedActual[lane].registers[1] == batchExpected[lane].registers[1]);
+            assert(preparedActual[lane].programCounter == batchExpected[lane].programCounter);
+            assert(preparedActual[lane].steps == batchExpected[lane].steps);
+            assert(preparedActual[lane].status == batchExpected[lane].status);
+        }
+    } else {
+        assert(!preparedResult.completed);
+    }
+
+    // Divergent lanes are rejected before the first region and the state remains
+    // byte-for-byte unchanged; prepared execution can therefore never hide a
+    // fallback or partial side effect.
+    XECVectorBatchState divergent{};
+    assert(packXECVectorBatchState(batchInput, divergent));
+    divergent.programCounter[3] = 1;
+    const XECVectorBatchState divergentBefore = divergent;
+    const auto divergentResult = executor.executePreparedPackedBatch(
+        *program, canonical, aot, preparedPath, divergent);
+    assert(!divergentResult.completed);
+    assert(std::memcmp(&divergent, &divergentBefore, sizeof(divergent)) == 0);
 
     return 0;
 }
