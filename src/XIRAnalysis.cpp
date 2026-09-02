@@ -53,6 +53,7 @@ XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noe
         case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); access.dataflowEligible = true; break;
         case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+        case XIROpcode::ShiftLeft32: case XIROpcode::ShiftRight32: case XIROpcode::ShiftRightArithmetic32:
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); break;
         case XIROpcode::Load8: case XIROpcode::Load16: case XIROpcode::Load32: case XIROpcode::Load8Signed: case XIROpcode::Load16Signed: case XIROpcode::Load64:
@@ -107,6 +108,7 @@ XIREffect effectsForInstruction(const XIRInstruction& instruction) noexcept {
         case XIROpcode::MoveImmediate: case XIROpcode::Move:
         case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
         case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+        case XIROpcode::ShiftLeft32: case XIROpcode::ShiftRight32: case XIROpcode::ShiftRightArithmetic32:
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
         case XIROpcode::CompareEqual:
             effects = effects | XIREffect::MayTrap; break;
@@ -131,6 +133,7 @@ XIRProgramProfile analyzeXIR(std::span<const XIRInstruction> program) {
             switch (opcode) {
                 case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
                 case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+                case XIROpcode::ShiftLeft32: case XIROpcode::ShiftRight32: case XIROpcode::ShiftRightArithmetic32:
                     ++profile.arithmeticOps; break;
                 case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
                 case XIROpcode::CompareEqual:
