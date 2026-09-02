@@ -23,13 +23,20 @@
 namespace {
 using namespace mosaic::exec;
 
+struct PreparedProgramRecord {
+    std::shared_ptr<const XECPreparedProgram> prepared;
+    uintptr_t guestBase = 0;
+    size_t guestLength = 0;
+    uint64_t guestGeneration = 0;
+    bool bound = false;
+};
+
 std::atomic<bool> gActive{false};
 std::shared_mutex gLifecycleMutex;
 XECVirtualJITRegistry gRegistry;
 XECExecutionEngine gExecutionEngine;
 std::shared_mutex gProgramMutex;
-std::unordered_map<MosaicXECJITProgramHandle,
-                   std::shared_ptr<const XECPreparedProgram>> gPrograms;
+std::unordered_map<MosaicXECJITProgramHandle, PreparedProgramRecord> gPrograms;
 std::atomic<uint64_t> gNextProgram{1};
 thread_local std::string gLastError;
 
@@ -82,6 +89,40 @@ void clearPreparedPrograms() {
     gPrograms.clear();
     gNextProgram.store(1, std::memory_order_release);
     gExecutionEngine.clear();
+}
+
+[[nodiscard]] bool rangesOverlap(uintptr_t aBase, size_t aLength,
+                                 uintptr_t bBase, size_t bLength) noexcept {
+    if (aLength == 0 || bLength == 0)
+        return false;
+    const uintptr_t aEnd = aBase + static_cast<uintptr_t>(aLength);
+    const uintptr_t bEnd = bBase + static_cast<uintptr_t>(bLength);
+    return aBase < bEnd && bBase < aEnd;
+}
+
+void invalidateBoundPrograms(uintptr_t base, size_t length) {
+    std::unique_lock programLock(gProgramMutex);
+    for (auto it = gPrograms.begin(); it != gPrograms.end();) {
+        const auto& record = it->second;
+        if (record.bound && rangesOverlap(
+                record.guestBase, record.guestLength, base, length)) {
+            it = gPrograms.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+[[nodiscard]] bool boundRecordStillCurrent(
+    const PreparedProgramRecord& record) {
+    if (!record.bound)
+        return true;
+    const auto region = gRegistry.lookup(record.guestBase);
+    if (!region || !region->logicallyExecutable())
+        return false;
+    return region->base == record.guestBase &&
+           region->length == record.guestLength &&
+           region->generation == record.guestGeneration;
 }
 
 [[nodiscard]] MosaicXECJITProgramHandle allocateProgramHandle() noexcept {
@@ -169,6 +210,8 @@ extern "C" int MosaicXECJITProtect(
             reinterpret_cast<uintptr_t>(base), length, fromRaw(protection),
             nativeMutation, gLastError))
         return 0;
+    if (nativeMutation.generation != nativeMutation.previousGeneration)
+        invalidateBoundPrograms(nativeMutation.base, nativeMutation.length);
     exportMutation(nativeMutation, mutation);
     return 1;
 }
@@ -183,6 +226,7 @@ extern "C" int MosaicXECJITMarkDirty(
     if (!gRegistry.markDirty(
             reinterpret_cast<uintptr_t>(base), length, nativeMutation, gLastError))
         return 0;
+    invalidateBoundPrograms(nativeMutation.base, nativeMutation.length);
     exportMutation(nativeMutation, mutation);
     return 1;
 }
@@ -192,10 +236,11 @@ extern "C" int MosaicXECJITUnregister(void* base, size_t length) {
     if (!active())
         return 0;
     gLastError.clear();
-    return gRegistry.unregisterRange(
-               reinterpret_cast<uintptr_t>(base), length, gLastError)
-        ? 1
-        : 0;
+    const uintptr_t rawBase = reinterpret_cast<uintptr_t>(base);
+    if (!gRegistry.unregisterRange(rawBase, length, gLastError))
+        return 0;
+    invalidateBoundPrograms(rawBase, length);
+    return 1;
 }
 
 extern "C" int MosaicXECJITLookup(
@@ -267,7 +312,7 @@ extern "C" int MosaicXECJITPublishXIR(
         }
         {
             std::unique_lock programLock(gProgramMutex);
-            gPrograms.emplace(handle, prepared);
+            gPrograms.emplace(handle, PreparedProgramRecord{.prepared = prepared});
         }
         *program = handle;
         exportPreparedStats(prepared->stats(), stats);
@@ -276,6 +321,34 @@ extern "C" int MosaicXECJITPublishXIR(
         gLastError = "failed to allocate XEC prepared program";
         return 0;
     }
+}
+
+extern "C" int MosaicXECJITBindProgram(
+    MosaicXECJITProgramHandle program, const void* guestAddress) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    if (program == 0 || !guestAddress) {
+        gLastError = "invalid prepared-program binding arguments";
+        return 0;
+    }
+    const auto region = gRegistry.lookup(reinterpret_cast<uintptr_t>(guestAddress));
+    if (!region || !region->logicallyExecutable()) {
+        gLastError = "prepared program must bind to a registered executable guest region";
+        return 0;
+    }
+    std::unique_lock programLock(gProgramMutex);
+    const auto found = gPrograms.find(program);
+    if (found == gPrograms.end()) {
+        gLastError = "unknown XEC prepared-program handle";
+        return 0;
+    }
+    found->second.guestBase = region->base;
+    found->second.guestLength = region->length;
+    found->second.guestGeneration = region->generation;
+    found->second.bound = true;
+    gLastError.clear();
+    return 1;
 }
 
 extern "C" int MosaicXECJITExecuteProgram(
@@ -293,22 +366,28 @@ extern "C" int MosaicXECJITExecuteProgram(
         return 0;
     }
 
-    std::shared_ptr<const XECPreparedProgram> prepared;
+    PreparedProgramRecord record;
     {
         std::shared_lock programLock(gProgramMutex);
         const auto found = gPrograms.find(program);
         if (found == gPrograms.end()) {
-            gLastError = "unknown XEC prepared-program handle";
+            gLastError = "unknown or invalidated XEC prepared-program handle";
             return 0;
         }
-        prepared = found->second;
+        record = found->second;
+    }
+    if (!boundRecordStillCurrent(record)) {
+        std::unique_lock programLock(gProgramMutex);
+        gPrograms.erase(program);
+        gLastError = "XEC prepared-program binding is stale";
+        return 0;
     }
 
     XECMachineState nativeState{};
     std::memcpy(&nativeState, state, sizeof(nativeState));
     XECPreparedExecutionTelemetry nativeTelemetry;
     const auto result = gExecutionEngine.execute(
-        *prepared,
+        *record.prepared,
         std::span<std::byte>(static_cast<std::byte*>(memory), memorySize),
         nativeState,
         instructionBudget,
