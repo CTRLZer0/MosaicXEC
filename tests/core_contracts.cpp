@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <mosaic/exec/XECAdaptiveScheduler.h>
 #include <mosaic/exec/XECBatchGeometry.h>
 #include <mosaic/exec/XIRAnalysis.h>
 #include <mosaic/exec/XIRDataflow.h>
@@ -66,5 +67,62 @@ int main() {
     const auto batch12 = xecCPUVectorBatchGeometry(12);
     assert(batch12.vectorizedContexts == 8 && batch12.vectorCount == 4 &&
            batch12.scalarTailContexts == 4);
+
+    // CPU shape evidence compares normalized real work. This specifically guards
+    // against collapsing x3 and x4 into the same context bucket or choosing x4
+    // merely because it completes more contexts per dispatch.
+    XECAdaptiveScheduler scheduler({
+        .costModel = {
+            .explorationAfterExecutions = 1,
+            .minimumSamplesForWinner = 1,
+        },
+    });
+    const XECWorkloadKey workload = XECWorkloadKey::trace(0x4350555348415045ULL);
+    assert(scheduler.registerWorkload(workload, arithmetic));
+
+    const XECCPUExecutionShape vectorX3{
+        .topology = XECCPUX8Topology::Vector4,
+        .macroWidth = 3,
+    };
+    const XECCPUExecutionShape hybridX3{
+        .topology = XECCPUX8Topology::HybridVector3Scalar2,
+        .macroWidth = 3,
+    };
+    const XECCPUExecutionShape vectorX4{
+        .topology = XECCPUX8Topology::Vector4,
+        .macroWidth = 4,
+    };
+
+    assert(scheduler.recordCPUExecutionShape(workload, {
+        .shape = vectorX3,
+        .batchDepth = 32,
+        .dynamicInstructions = 196608,
+        .elapsedNanoseconds = 4625,
+    }));
+    assert(scheduler.recordCPUExecutionShape(workload, {
+        .shape = hybridX3,
+        .batchDepth = 32,
+        .dynamicInstructions = 196608,
+        .elapsedNanoseconds = 4292,
+    }));
+    assert(scheduler.recordCPUExecutionShape(workload, {
+        .shape = vectorX4,
+        .batchDepth = 32,
+        .dynamicInstructions = 262144,
+        .elapsedNanoseconds = 9792,
+    }));
+
+    const auto shapeDecision = scheduler.decideCPUExecutionShape(workload, 32, 32);
+    assert(shapeDecision.has_value());
+    assert(shapeDecision->reason == XECCPUExecutionShapeDecisionReason::MeasuredWinner);
+    assert(shapeDecision->shape == hybridX3);
+    assert(shapeDecision->estimatedNanosecondsPerXIR > 0.0);
+
+    const auto singleWaveDecision = scheduler.decideCPUExecutionShape(workload, 32, 1);
+    assert(singleWaveDecision.has_value());
+    assert(singleWaveDecision->reason == XECCPUExecutionShapeDecisionReason::SafeDefault);
+    assert(singleWaveDecision->shape.topology == XECCPUX8Topology::Vector4);
+    assert(singleWaveDecision->shape.macroWidth == 1);
+
     return 0;
 }
