@@ -143,10 +143,12 @@ void exportPreparedStats(const XECPreparedProgramStats& source,
         .optimized_fast_operations = source.optimizedFastOperations,
         .canonical_covered_operations = source.canonicalCoveredOperations,
         .wave_grouped_operations = source.waveGroupedOperations,
+        .trace_fast_instructions = source.traceFastInstructions,
         .elided_instructions = source.elidedInstructions,
         .folded_instructions = source.foldedInstructions,
         .canonical_enabled_regions = source.canonicalEnabledRegions,
         .maximum_parallel_width = source.maximumParallelWidth,
+        .prepared_trace_segments = source.preparedTraceSegments,
         .execution_plan_cache_hit = static_cast<uint8_t>(
             source.executionPlanCacheHit ? 1U : 0U),
     };
@@ -159,10 +161,12 @@ void exportExecutionTelemetry(const XECPreparedExecutionTelemetry& source,
     *destination = {
         .tier = static_cast<uint8_t>(source.tier),
         .canonical_instructions = source.canonicalInstructions,
+        .trace_fast_instructions = source.traceFastInstructions,
         .dispatchless_instructions = source.dispatchlessInstructions,
         .replicated_instructions = source.replicatedInstructions,
         .fallback_instructions = source.fallbackInstructions,
         .canonical_entries = source.canonicalEntries,
+        .trace_fast_entries = source.traceFastEntries,
         .dispatchless_entries = source.dispatchlessEntries,
         .replicated_entries = source.replicatedEntries,
         .fallback_segments = source.fallbackSegments,
@@ -210,8 +214,6 @@ extern "C" int MosaicXECJITRegister(
 
 extern "C" int MosaicXECJITProtect(
     void* base, size_t length, uint8_t protection, MosaicXECJITMutation* mutation) {
-    // Serialize region mutation with execution's generation check. This makes
-    // stale bindings fail closed instead of racing into the timed execution.
     std::unique_lock lifecycleLock(gLifecycleMutex);
     if (!active())
         return 0;
@@ -313,6 +315,7 @@ extern "C" int MosaicXECJITPublishXIR(
                 {.boundaryLiveRegisterMask = boundaryLiveRegisterMask,
                  .enableCanonicalAOT = true,
                  .enableDispatchlessWaves = true,
+                 .enablePreparedTraceFastPath = true,
                  .fallbackSliceInstructions = 64}))
             return 0;
 
