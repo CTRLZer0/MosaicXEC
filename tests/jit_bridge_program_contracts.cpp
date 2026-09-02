@@ -55,6 +55,9 @@ int main() {
     assert(stats.optimized_fast_operations == 256);
     assert(stats.canonical_covered_operations == 256);
     assert(stats.canonical_enabled_regions == 1);
+    assert(stats.trace_fast_instructions == 0);
+    assert(stats.prepared_trace_segments == 1);
+    assert(stats.trace_resident_register_mask == 0x3U);
     assert(stats.elided_instructions == 0);
     assert(stats.folded_instructions == 0);
 
@@ -87,8 +90,11 @@ int main() {
     assert(state.steps == 256);
     assert(telemetry.tier == MOSAIC_XEC_EXEC_TIER_CANONICAL_AOT);
     assert(telemetry.canonical_instructions == 256);
+    assert(telemetry.trace_fast_instructions == 0);
     assert(telemetry.fallback_instructions == 0);
     assert(telemetry.canonical_entries == 1);
+    assert(telemetry.resident_register_mask == 0x3U);
+    assert(telemetry.resident_flushes == 1);
 
     // Dirty guest code must invalidate the bound prepared handle automatically.
     MosaicXECJITMutation dirty{};
@@ -115,7 +121,6 @@ int main() {
     assert(MosaicXECJITExecuteProgram(
         protectedHandle, memory.data(), memory.size(), &state, 256, nullptr) == 0);
 
-    // Restore executable guest metadata before testing an explicit unregister.
     MosaicXECJITMutation restoreProtection{};
     assert(MosaicXECJITProtect(
         reinterpret_cast<void*>(guestBase), guestLength,
