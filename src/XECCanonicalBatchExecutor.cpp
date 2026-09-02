@@ -158,9 +158,92 @@ void executeBatchRegion(const XECCanonicalKernelRegion& canonicalRegion,
         state.steps[lane] += region.instructionCount;
     }
 }
+
+[[nodiscard]] bool executeBatchRegionForWidth(
+    uint32_t vectorCount,
+    const XECCanonicalKernelRegion& canonicalRegion,
+    const XECCanonicalAOTRegion& planned,
+    const XECCompiledRegion& region,
+    XECVectorBatchState& state) noexcept {
+    switch (vectorCount) {
+        case 1: executeBatchRegion<1>(canonicalRegion, planned, region, state); return true;
+        case 2: executeBatchRegion<2>(canonicalRegion, planned, region, state); return true;
+        case 3: executeBatchRegion<3>(canonicalRegion, planned, region, state); return true;
+        case 4: executeBatchRegion<4>(canonicalRegion, planned, region, state); return true;
+        default: return false;
+    }
+}
 #endif
 
 }  // namespace
+
+bool buildXECCanonicalAOTBatchPath(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    uint64_t startPC,
+    uint64_t instructionBudget,
+    XECCanonicalAOTBatchPath& output,
+    std::string& diagnostic) {
+    output = {};
+    diagnostic.clear();
+    if (!batchPlansMatch(program, canonical, plan) || program.empty() ||
+        program.regionByPC.size() != program.instructions.size() || instructionBudget == 0) {
+        diagnostic = "prepared canonical batch path requires matching non-empty plans";
+        return false;
+    }
+
+    uint64_t consumed = 0;
+    uint64_t pc = startPC;
+    try {
+        while (consumed < instructionBudget) {
+            if (pc >= program.instructions.size()) {
+                diagnostic = "prepared canonical batch path leaves the compiled program";
+                return false;
+            }
+            const uint32_t token = program.regionByPC[static_cast<size_t>(pc)];
+            if (token == 0 || token > program.regions.size() ||
+                token > canonical.regions.size() || token > plan.regions.size()) {
+                diagnostic = "prepared canonical batch path contains an uncovered PC";
+                return false;
+            }
+            const uint32_t regionIndex = token - 1U;
+            const auto& region = program.regions[regionIndex];
+            const auto& canonicalRegion = canonical.regions[regionIndex];
+            const auto& planned = plan.regions[regionIndex];
+            if (!canonicalRegion.enabled || !planned.enabled ||
+                planned.kind == XECCanonicalAOTKernelKind::None ||
+                region.startPC != pc || region.instructionCount == 0 ||
+                region.instructionCount > instructionBudget - consumed) {
+                diagnostic = "prepared canonical batch path requires exact full-region coverage";
+                return false;
+            }
+            output.regionIndices_.push_back(regionIndex);
+            consumed += region.instructionCount;
+            pc += region.instructionCount;
+        }
+    } catch (...) {
+        output = {};
+        diagnostic = "failed to allocate prepared canonical batch path";
+        return false;
+    }
+
+    if (consumed != instructionBudget || output.regionIndices_.empty()) {
+        output = {};
+        diagnostic = "prepared canonical batch path did not consume the exact budget";
+        return false;
+    }
+
+    output.program_ = &program;
+    output.canonical_ = &canonical;
+    output.plan_ = &plan;
+    output.executionPlanIdentity_ = program.executionPlanIdentity;
+    output.startPC_ = startPC;
+    output.endPC_ = pc;
+    output.instructionBudget_ = instructionBudget;
+    output.valid_ = true;
+    return true;
+}
 
 XECCanonicalAOTBatchResult XECCanonicalAOTCPUExecutor::executePackedBatch(
     const XECCompiledProgram& program,
@@ -220,14 +303,10 @@ XECCanonicalAOTBatchResult XECCanonicalAOTCPUExecutor::executePackedBatch(
             region.startPC != pc || remaining < region.instructionCount)
             break;
 
-        switch (state.contextCount / 2U) {
-            case 1: executeBatchRegion<1>(canonicalRegion, planned, region, state); break;
-            case 2: executeBatchRegion<2>(canonicalRegion, planned, region, state); break;
-            case 3: executeBatchRegion<3>(canonicalRegion, planned, region, state); break;
-            case 4: executeBatchRegion<4>(canonicalRegion, planned, region, state); break;
-            default:
-                scalarFallback(remaining);
-                return result;
+        if (!executeBatchRegionForWidth(
+                state.contextCount / 2U, canonicalRegion, planned, region, state)) {
+            scalarFallback(remaining);
+            return result;
         }
         consumed += region.instructionCount;
         result.kernelCoveredInstructionsPerContext += region.instructionCount;
@@ -260,6 +339,60 @@ XECCanonicalAOTBatchResult XECCanonicalAOTCPUExecutor::executePackedBatch(
             state.status[lane] = static_cast<uint32_t>(XECStatus::BudgetExhausted);
         result.status[lane] = static_cast<XECStatus>(state.status[lane]);
     }
+    return result;
+#endif
+}
+
+XECCanonicalAOTPreparedBatchResult XECCanonicalAOTCPUExecutor::executePreparedPackedBatch(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    const XECCanonicalAOTBatchPath& path,
+    XECVectorBatchState& state) const noexcept {
+    XECCanonicalAOTPreparedBatchResult result;
+    result.contextCount = state.contextCount;
+    result.vectorCount = state.validContextCount() ? state.contextCount / 2U : 0U;
+
+#if !MOSAICXEC_CANONICAL_BATCH_HAS_NEON128
+    return result;
+#else
+    // The prepared path is an immutable proof bound to these exact process-local
+    // plan objects. State validation remains dynamic and fails closed; no fallback
+    // or guest-memory access can occur from this entry point.
+    if (!path.valid_ || path.program_ != &program || path.canonical_ != &canonical ||
+        path.plan_ != &plan ||
+        (path.executionPlanIdentity_ != 0 && program.executionPlanIdentity != 0 &&
+         path.executionPlanIdentity_ != program.executionPlanIdentity) ||
+        !state.validContextCount() || !state.lockstep() ||
+        state.status[0] != static_cast<uint32_t>(XECStatus::Running) ||
+        state.programCounter[0] != path.startPC_)
+        return result;
+
+    const uint32_t vectorCount = state.contextCount / 2U;
+    uint64_t covered = 0;
+    for (const uint32_t regionIndex : path.regionIndices_) {
+        // Region indices and kind/coverage were proven when the immutable path
+        // was built. The bound plan objects must remain alive and unchanged.
+        const auto& region = program.regions[regionIndex];
+        const auto& canonicalRegion = canonical.regions[regionIndex];
+        const auto& planned = plan.regions[regionIndex];
+        if (!executeBatchRegionForWidth(
+                vectorCount, canonicalRegion, planned, region, state))
+            return result;
+        covered += region.instructionCount;
+    }
+
+    if (covered != path.instructionBudget_ || state.programCounter[0] != path.endPC_)
+        return result;
+
+    for (uint32_t lane = 0; lane < state.contextCount; ++lane) {
+        if (state.status[lane] == static_cast<uint32_t>(XECStatus::Running))
+            state.status[lane] = static_cast<uint32_t>(XECStatus::BudgetExhausted);
+    }
+
+    result.backend = XECVectorBackend::NEON128;
+    result.kernelCoveredInstructionsPerContext = covered;
+    result.completed = true;
     return result;
 #endif
 }
