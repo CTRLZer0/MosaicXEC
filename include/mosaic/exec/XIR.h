@@ -46,7 +46,11 @@ enum class XIROpcode : uint32_t {
     Store16,
     Store32,
     Multiply,
-    ShiftRightArithmetic,
+    // Arithmetic shift of the low 32 bits. Shift 0 preserves the value; shift
+    // amounts >=32 produce all sign bits. The result is zero-extended to XIR's
+    // 64-bit register representation.
+    ShiftRightArithmetic32,
+    // Rotate the low 32 bits right by (rhs & 31), zero-extending the result.
     RotateRight32,
     SetEqual,
     SetNotEqual,
