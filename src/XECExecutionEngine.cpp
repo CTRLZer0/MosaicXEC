@@ -35,6 +35,28 @@ namespace {
     return true;
 }
 
+[[nodiscard]] bool dispatchlessRegionAtPC(
+    const XECPreparedProgram& prepared,
+    size_t pc,
+    uint32_t& regionIndex) noexcept {
+    regionIndex = 0;
+    const auto* program = prepared.compiled();
+    if (!program || !prepared.options_.enableDispatchlessWaves ||
+        pc >= program->regionByPC.size())
+        return false;
+    const uint32_t token = program->regionByPC[pc];
+    if (token == 0 || token > program->regions.size() ||
+        token > prepared.wavePlan().regions.size())
+        return false;
+    const auto& region = program->regions[token - 1];
+    const auto& planned = prepared.wavePlan().regions[token - 1];
+    if (region.constant || region.startPC != pc || region.instructionCount == 0 ||
+        !planned.enabled || planned.groupCount >= region.operationCount)
+        return false;
+    regionIndex = token - 1;
+    return true;
+}
+
 [[nodiscard]] size_t nextCanonicalStart(
     const XECPreparedProgram& prepared,
     size_t afterPC) noexcept {
@@ -52,12 +74,19 @@ namespace {
 void finalizeTelemetry(XECPreparedExecutionTelemetry* telemetry) noexcept {
     if (!telemetry)
         return;
-    if (telemetry->canonicalInstructions != 0 && telemetry->fallbackInstructions != 0)
+    const uint32_t usedTiers =
+        (telemetry->canonicalInstructions != 0 ? 1U : 0U) +
+        (telemetry->dispatchlessInstructions != 0 ? 1U : 0U) +
+        (telemetry->replicatedInstructions != 0 ? 1U : 0U);
+    if (usedTiers > 1) {
         telemetry->tier = XECPreparedExecutionTier::Hybrid;
-    else if (telemetry->canonicalInstructions != 0)
+    } else if (telemetry->canonicalInstructions != 0) {
         telemetry->tier = XECPreparedExecutionTier::CanonicalAOT;
-    // A fallback-only execution has already recorded whether it used the
-    // dispatchless-wave or replicated entry point; preserve that exact tier.
+    } else if (telemetry->dispatchlessInstructions != 0) {
+        telemetry->tier = XECPreparedExecutionTier::DispatchlessWave;
+    } else {
+        telemetry->tier = XECPreparedExecutionTier::Replicated;
+    }
 }
 
 }  // namespace
@@ -157,8 +186,22 @@ XECExecutionResult XECExecutionEngine::execute(
     uint64_t consumed = 0;
     while (consumed < instructionBudget &&
            state.status == static_cast<uint32_t>(XECStatus::Running)) {
-        if (state.programCounter >= program.instructions.size())
-            return replicated.execute(program, memory, state, instructionBudget - consumed);
+        if (state.programCounter >= program.instructions.size()) {
+            const uint64_t beforeSteps = state.steps;
+            const auto result = replicated.execute(
+                program, memory, state, instructionBudget - consumed);
+            const uint64_t executed = state.steps - beforeSteps;
+            if (telemetry) {
+                telemetry->replicatedInstructions += executed;
+                telemetry->fallbackInstructions += executed;
+                if (executed != 0) {
+                    ++telemetry->replicatedEntries;
+                    ++telemetry->fallbackSegments;
+                }
+                finalizeTelemetry(telemetry);
+            }
+            return result;
+        }
 
         const size_t pc = static_cast<size_t>(state.programCounter);
         const uint64_t remaining = instructionBudget - consumed;
@@ -184,24 +227,31 @@ XECExecutionResult XECExecutionEngine::execute(
                     finalizeTelemetry(telemetry);
                     return result;
                 }
-                // A per-region canonical call intentionally exhausts its local
-                // budget. Restore logical runnability before selecting the next
-                // segment; no architectural guest state is changed here.
                 state.status = static_cast<uint32_t>(XECStatus::Running);
                 continue;
             }
         }
 
-        uint64_t slice = remaining;
-        const size_t nextCanonical = nextCanonicalStart(prepared, pc + 1);
-        if (nextCanonical > pc && nextCanonical < program.instructions.size())
-            slice = std::min<uint64_t>(slice, nextCanonical - pc);
-        if (prepared.options_.fallbackSliceInstructions != 0)
-            slice = std::min<uint64_t>(slice, prepared.options_.fallbackSliceInstructions);
-        slice = std::max<uint64_t>(slice, 1);
-
+        // Dispatchless execution is deliberately confined to one proven region
+        // so telemetry never attributes the executor's internal replicated
+        // fallback to the dispatchless tier.
+        uint32_t dispatchlessRegionIndex = 0;
         const bool useDispatchless =
-            prepared.options_.enableDispatchlessWaves && !prepared.wavePlan().empty();
+            dispatchlessRegionAtPC(prepared, pc, dispatchlessRegionIndex) &&
+            remaining >= program.regions[dispatchlessRegionIndex].instructionCount;
+
+        uint64_t slice = remaining;
+        if (useDispatchless) {
+            slice = program.regions[dispatchlessRegionIndex].instructionCount;
+        } else {
+            const size_t nextCanonical = nextCanonicalStart(prepared, pc + 1);
+            if (nextCanonical > pc && nextCanonical < program.instructions.size())
+                slice = std::min<uint64_t>(slice, nextCanonical - pc);
+            if (prepared.options_.fallbackSliceInstructions != 0)
+                slice = std::min<uint64_t>(slice, prepared.options_.fallbackSliceInstructions);
+            slice = std::max<uint64_t>(slice, 1);
+        }
+
         const uint64_t beforeSteps = state.steps;
         XECExecutionResult result;
         if (useDispatchless) {
@@ -214,11 +264,15 @@ XECExecutionResult XECExecutionEngine::execute(
         consumed += executed;
         if (telemetry) {
             telemetry->fallbackInstructions += executed;
-            ++telemetry->fallbackSegments;
-            if (telemetry->canonicalInstructions == 0) {
-                telemetry->tier = useDispatchless
-                    ? XECPreparedExecutionTier::DispatchlessWave
-                    : XECPreparedExecutionTier::Replicated;
+            if (executed != 0) {
+                ++telemetry->fallbackSegments;
+                if (useDispatchless) {
+                    telemetry->dispatchlessInstructions += executed;
+                    ++telemetry->dispatchlessEntries;
+                } else {
+                    telemetry->replicatedInstructions += executed;
+                    ++telemetry->replicatedEntries;
+                }
             }
         }
         if (result.status != XECStatus::BudgetExhausted || executed == 0) {
