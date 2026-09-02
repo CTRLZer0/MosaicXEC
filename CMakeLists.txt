@@ -170,6 +170,10 @@ if(MOSAICXEC_BUILD_BENCHMARKS)
     target_link_libraries(mosaicxec-packed-pair-bench PRIVATE mosaicxec::core)
     mosaicxec_warnings(mosaicxec-packed-pair-bench)
 
+    add_executable(mosaicxec-canonical-aot-bench tools/xec-canonical-aot-bench/main.cpp)
+    target_link_libraries(mosaicxec-canonical-aot-bench PRIVATE mosaicxec::core)
+    mosaicxec_warnings(mosaicxec-canonical-aot-bench)
+
     add_executable(mosaicxec-native-reference-bench tools/xec-native-reference-bench/main.cpp)
     target_link_libraries(mosaicxec-native-reference-bench PRIVATE mosaicxec::core)
     mosaicxec_warnings(mosaicxec-native-reference-bench)
