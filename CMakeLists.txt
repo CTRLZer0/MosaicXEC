@@ -30,6 +30,7 @@ add_library(mosaicxec_core
     src/XECTranslationCache.cpp
     src/XECTranslationImage.cpp
     src/XECExecutor.cpp
+    src/XECGuestMemoryExecutor.cpp
     src/XECMemoizedExecutor.cpp
     src/XECRegionOptimizer.cpp
     src/XECExecutionPlanCache.cpp
@@ -222,6 +223,7 @@ if(MOSAICXEC_BUILD_TESTS)
     mosaicxec_add_contract(mosaicxec_translation_cache_contracts tests/translation_cache_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_execution_contracts tests/execution_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_guest_primitive_contracts tests/guest_primitive_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_guest_memory_contracts tests/guest_memory_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_cpu_region_contracts tests/cpu_region_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_region_optimizer_contracts tests/region_optimizer_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_execution_plan_cache_contracts tests/execution_plan_cache_contracts.cpp)
