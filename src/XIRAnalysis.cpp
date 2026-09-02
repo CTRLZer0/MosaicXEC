@@ -13,20 +13,73 @@ void hashWord(uint64_t& hash, uint64_t value) noexcept {
     for (unsigned shift = 0; shift < 64; shift += 8) { hash ^= static_cast<uint8_t>((value >> shift) & 0xffU); hash *= kFNVPrime; }
 }
 [[nodiscard]] XIRValidationResult invalid(XIRValidationError error, size_t instructionIndex) noexcept { return {.error = error, .instructionIndex = instructionIndex}; }
+
+[[nodiscard]] bool isRegisterBinary(XIROpcode opcode) noexcept {
+    switch (opcode) {
+        case XIROpcode::Add:
+        case XIROpcode::Subtract:
+        case XIROpcode::BitAnd:
+        case XIROpcode::BitOr:
+        case XIROpcode::BitXor:
+        case XIROpcode::ShiftLeft:
+        case XIROpcode::ShiftRight:
+        case XIROpcode::Multiply:
+        case XIROpcode::ShiftRightArithmetic:
+        case XIROpcode::RotateRight32:
+        case XIROpcode::SetEqual:
+        case XIROpcode::SetNotEqual:
+        case XIROpcode::SetLessUnsigned:
+        case XIROpcode::SetLessSigned:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool isLoad(XIROpcode opcode) noexcept {
+    switch (opcode) {
+        case XIROpcode::Load8:
+        case XIROpcode::Load16:
+        case XIROpcode::Load32:
+        case XIROpcode::Load8Signed:
+        case XIROpcode::Load16Signed:
+        case XIROpcode::Load64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool isStore(XIROpcode opcode) noexcept {
+    switch (opcode) {
+        case XIROpcode::Store8:
+        case XIROpcode::Store16:
+        case XIROpcode::Store32:
+        case XIROpcode::Store64:
+            return true;
+        default:
+            return false;
+    }
+}
 }  // namespace
 
 XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noexcept {
     XIRInstructionAccess access;
     const auto read = [&](uint32_t index) { if (!validRegister(index)) { access.validRegisters = false; return; } access.readRegisterMask |= registerBit(index); };
     const auto write = [&](uint32_t index) { if (!validRegister(index)) { access.validRegisters = false; return; } access.writeRegisterMask |= registerBit(index); };
-    switch (static_cast<XIROpcode>(instruction.opcode)) {
+    const auto opcode = static_cast<XIROpcode>(instruction.opcode);
+    switch (opcode) {
         case XIROpcode::Nop: access.dataflowEligible = true; break;
         case XIROpcode::MoveImmediate: write(instruction.destination); access.dataflowEligible = true; break;
         case XIROpcode::Move: read(instruction.source0); write(instruction.destination); access.dataflowEligible = true; break;
         case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
+        case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+        case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); access.dataflowEligible = true; break;
-        case XIROpcode::Load64: read(instruction.source0); write(instruction.destination); break;
-        case XIROpcode::Store64: read(instruction.source0); read(instruction.source1); break;
+        case XIROpcode::Load8: case XIROpcode::Load16: case XIROpcode::Load32: case XIROpcode::Load8Signed: case XIROpcode::Load16Signed: case XIROpcode::Load64:
+            read(instruction.source0); write(instruction.destination); break;
+        case XIROpcode::Store8: case XIROpcode::Store16: case XIROpcode::Store32: case XIROpcode::Store64:
+            read(instruction.source0); read(instruction.source1); break;
         case XIROpcode::CompareEqual: read(instruction.source0); read(instruction.source1); access.writesPredicate = true; access.dataflowEligible = true; break;
         case XIROpcode::BranchIf: access.readsPredicate = true; break;
         case XIROpcode::Halt: break;
@@ -65,13 +118,22 @@ XIREffect effectsForInstruction(const XIRInstruction& instruction) noexcept {
     if (access.readRegisterMask != 0) effects = effects | XIREffect::ReadsRegisters;
     if (access.writeRegisterMask != 0) effects = effects | XIREffect::WritesRegisters;
     if (access.readsPredicate || access.writesPredicate) effects = effects | XIREffect::Predicate;
-    switch (static_cast<XIROpcode>(instruction.opcode)) {
+    const auto opcode = static_cast<XIROpcode>(instruction.opcode);
+    if (isLoad(opcode))
+        return effects | XIREffect::ReadsMemory | XIREffect::MayTrap;
+    if (isStore(opcode))
+        return effects | XIREffect::WritesMemory | XIREffect::MayTrap;
+    switch (opcode) {
         case XIROpcode::Nop: break;
-        case XIROpcode::MoveImmediate: case XIROpcode::Move: case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight: case XIROpcode::CompareEqual: effects = effects | XIREffect::MayTrap; break;
-        case XIROpcode::Load64: effects = effects | XIREffect::ReadsMemory | XIREffect::MayTrap; break;
-        case XIROpcode::Store64: effects = effects | XIREffect::WritesMemory | XIREffect::MayTrap; break;
+        case XIROpcode::MoveImmediate: case XIROpcode::Move:
+        case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
+        case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+        case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
+        case XIROpcode::CompareEqual:
+            effects = effects | XIREffect::MayTrap; break;
         case XIROpcode::BranchIf: effects = effects | XIREffect::ControlFlow | XIREffect::MayTrap; break;
         case XIROpcode::Halt: effects = effects | XIREffect::Terminal | XIREffect::ControlFlow; break;
+        default: break;
     }
     return effects;
 }
@@ -80,16 +142,25 @@ XIRProgramProfile analyzeXIR(std::span<const XIRInstruction> program) {
     XIRProgramProfile profile; profile.instructionCount = program.size(); if (program.empty()) return profile;
     std::vector<bool> branchTargets(program.size(), false); size_t straightLineRun = 0;
     for (const auto& instruction : program) {
+        const auto opcode = static_cast<XIROpcode>(instruction.opcode);
         const XIREffect effects = effectsForInstruction(instruction); profile.aggregateEffects = profile.aggregateEffects | effects;
-        switch (static_cast<XIROpcode>(instruction.opcode)) {
-            case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight: ++profile.arithmeticOps; break;
-            case XIROpcode::Load64: ++profile.memoryReadOps; break;
-            case XIROpcode::Store64: ++profile.memoryWriteOps; break;
-            case XIROpcode::CompareEqual: ++profile.predicateOps; break;
-            case XIROpcode::BranchIf: ++profile.branchOps; if (instruction.immediate < program.size()) branchTargets[static_cast<size_t>(instruction.immediate)] = true; break;
-            case XIROpcode::Halt: ++profile.terminalOps; break;
-            case XIROpcode::Nop: case XIROpcode::MoveImmediate: case XIROpcode::Move: break;
-            default: ++profile.invalidOpcodes; break;
+        if (isLoad(opcode)) {
+            ++profile.memoryReadOps;
+        } else if (isStore(opcode)) {
+            ++profile.memoryWriteOps;
+        } else {
+            switch (opcode) {
+                case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
+                case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+                    ++profile.arithmeticOps; break;
+                case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
+                case XIROpcode::CompareEqual:
+                    ++profile.predicateOps; break;
+                case XIROpcode::BranchIf: ++profile.branchOps; if (instruction.immediate < program.size()) branchTargets[static_cast<size_t>(instruction.immediate)] = true; break;
+                case XIROpcode::Halt: ++profile.terminalOps; break;
+                case XIROpcode::Nop: case XIROpcode::MoveImmediate: case XIROpcode::Move: break;
+                default: ++profile.invalidOpcodes; break;
+            }
         }
         ++straightLineRun;
         if (hasEffect(effects, XIREffect::ControlFlow)) { profile.maximumStraightLineRun = std::max(profile.maximumStraightLineRun, straightLineRun); straightLineRun = 0; }
