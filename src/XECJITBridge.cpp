@@ -1,27 +1,353 @@
 /*
- * Mosaic — XEC JIT compatibility C bridge
+ * MosaicXEC — JIT compatibility C bridge
  * Copyright (C) 2026 Mosaic contributors.
  * License: GNU Affero General Public License v3.0
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 #include <mosaic/exec/XECJITBridge.h>
+
+#include <mosaic/exec/XECExecutionEngine.h>
 #include <mosaic/exec/XECVirtualJIT.h>
+
 #include <atomic>
+#include <cstddef>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
-namespace {std::atomic<bool>gActive{false};std::shared_mutex gLifecycleMutex;mosaic::exec::XECVirtualJITRegistry gRegistry;thread_local std::string gLastError;
-mosaic::exec::XECGuestProtection fromRaw(uint8_t raw)noexcept{using mosaic::exec::XECGuestProtection;XECGuestProtection p=XECGuestProtection::None;if(raw&MOSAIC_XEC_GUEST_PROT_READ)p=p|XECGuestProtection::Read;if(raw&MOSAIC_XEC_GUEST_PROT_WRITE)p=p|XECGuestProtection::Write;if(raw&MOSAIC_XEC_GUEST_PROT_EXEC)p=p|XECGuestProtection::Execute;return p;}
-uint8_t toRaw(mosaic::exec::XECGuestProtection p)noexcept{using mosaic::exec::XECGuestProtection;uint8_t r=0;if(mosaic::exec::hasProtection(p,XECGuestProtection::Read))r|=MOSAIC_XEC_GUEST_PROT_READ;if(mosaic::exec::hasProtection(p,XECGuestProtection::Write))r|=MOSAIC_XEC_GUEST_PROT_WRITE;if(mosaic::exec::hasProtection(p,XECGuestProtection::Execute))r|=MOSAIC_XEC_GUEST_PROT_EXEC;return r;}
-void exportMutation(const mosaic::exec::XECVirtualJITMutation&s,MosaicXECJITMutation*d)noexcept{if(d)*d={s.base,s.length,s.previousGeneration,s.generation};}
-bool active(){if(gActive.load(std::memory_order_acquire))return true;gLastError="XEC JIT compatibility is inactive";return false;}}
-extern "C" int MosaicXECJITActivate(void){std::unique_lock l(gLifecycleMutex);gActive.store(false,std::memory_order_release);gRegistry.clear();gLastError.clear();gActive.store(true,std::memory_order_release);return 1;}
-extern "C" void MosaicXECJITDeactivate(void){std::unique_lock l(gLifecycleMutex);gActive.store(false,std::memory_order_release);gRegistry.clear();gLastError.clear();}
-extern "C" int MosaicXECJITIsActive(void){return gActive.load(std::memory_order_acquire)?1:0;}
-extern "C" int MosaicXECJITRegister(void*base,size_t length,uint8_t prot,MosaicXECJITMutation*m){std::shared_lock l(gLifecycleMutex);if(!active())return 0;gLastError.clear();mosaic::exec::XECVirtualJITMutation n;if(!gRegistry.registerRegion(reinterpret_cast<uintptr_t>(base),length,fromRaw(prot),n,gLastError))return 0;exportMutation(n,m);return 1;}
-extern "C" int MosaicXECJITProtect(void*base,size_t length,uint8_t prot,MosaicXECJITMutation*m){std::shared_lock l(gLifecycleMutex);if(!active())return 0;gLastError.clear();mosaic::exec::XECVirtualJITMutation n;if(!gRegistry.protectRange(reinterpret_cast<uintptr_t>(base),length,fromRaw(prot),n,gLastError))return 0;exportMutation(n,m);return 1;}
-extern "C" int MosaicXECJITMarkDirty(void*base,size_t length,MosaicXECJITMutation*m){std::shared_lock l(gLifecycleMutex);if(!active())return 0;gLastError.clear();mosaic::exec::XECVirtualJITMutation n;if(!gRegistry.markDirty(reinterpret_cast<uintptr_t>(base),length,n,gLastError))return 0;exportMutation(n,m);return 1;}
-extern "C" int MosaicXECJITUnregister(void*base,size_t length){std::shared_lock l(gLifecycleMutex);if(!active())return 0;gLastError.clear();return gRegistry.unregisterRange(reinterpret_cast<uintptr_t>(base),length,gLastError)?1:0;}
-extern "C" int MosaicXECJITLookup(const void*address,MosaicXECJITRegion*region){std::shared_lock l(gLifecycleMutex);if(!active()||!address||!region)return 0;auto f=gRegistry.lookup(reinterpret_cast<uintptr_t>(address));if(!f)return 0;*region={f->base,f->length,toRaw(f->guestProtection),f->generation};return 1;}
-extern "C" uint8_t MosaicXECJITHostProtection(uint8_t guest){uint8_t host=guest&static_cast<uint8_t>(MOSAIC_XEC_GUEST_PROT_READ|MOSAIC_XEC_GUEST_PROT_WRITE);if(guest&MOSAIC_XEC_GUEST_PROT_EXEC)host|=MOSAIC_XEC_GUEST_PROT_READ;return host;}
-extern "C" const char*MosaicXECJITLastError(void){return gLastError.c_str();}
+#include <unordered_map>
+#include <vector>
+
+namespace {
+using namespace mosaic::exec;
+
+std::atomic<bool> gActive{false};
+std::shared_mutex gLifecycleMutex;
+XECVirtualJITRegistry gRegistry;
+XECExecutionEngine gExecutionEngine;
+std::shared_mutex gProgramMutex;
+std::unordered_map<MosaicXECJITProgramHandle,
+                   std::shared_ptr<const XECPreparedProgram>> gPrograms;
+std::atomic<uint64_t> gNextProgram{1};
+thread_local std::string gLastError;
+
+static_assert(sizeof(MosaicXECXIRInstruction) == sizeof(XIRInstruction));
+static_assert(sizeof(MosaicXECMachineState) == sizeof(XECMachineState));
+
+[[nodiscard]] XECGuestProtection fromRaw(uint8_t raw) noexcept {
+    XECGuestProtection protection = XECGuestProtection::None;
+    if (raw & MOSAIC_XEC_GUEST_PROT_READ)
+        protection = protection | XECGuestProtection::Read;
+    if (raw & MOSAIC_XEC_GUEST_PROT_WRITE)
+        protection = protection | XECGuestProtection::Write;
+    if (raw & MOSAIC_XEC_GUEST_PROT_EXEC)
+        protection = protection | XECGuestProtection::Execute;
+    return protection;
+}
+
+[[nodiscard]] uint8_t toRaw(XECGuestProtection protection) noexcept {
+    uint8_t raw = 0;
+    if (hasProtection(protection, XECGuestProtection::Read))
+        raw |= MOSAIC_XEC_GUEST_PROT_READ;
+    if (hasProtection(protection, XECGuestProtection::Write))
+        raw |= MOSAIC_XEC_GUEST_PROT_WRITE;
+    if (hasProtection(protection, XECGuestProtection::Execute))
+        raw |= MOSAIC_XEC_GUEST_PROT_EXEC;
+    return raw;
+}
+
+void exportMutation(const XECVirtualJITMutation& source,
+                    MosaicXECJITMutation* destination) noexcept {
+    if (destination) {
+        *destination = {
+            source.base,
+            source.length,
+            source.previousGeneration,
+            source.generation,
+        };
+    }
+}
+
+[[nodiscard]] bool active() {
+    if (gActive.load(std::memory_order_acquire))
+        return true;
+    gLastError = "XEC JIT compatibility is inactive";
+    return false;
+}
+
+void clearPreparedPrograms() {
+    std::unique_lock programLock(gProgramMutex);
+    gPrograms.clear();
+    gNextProgram.store(1, std::memory_order_release);
+    gExecutionEngine.clear();
+}
+
+[[nodiscard]] MosaicXECJITProgramHandle allocateProgramHandle() noexcept {
+    const uint64_t handle = gNextProgram.fetch_add(1, std::memory_order_relaxed);
+    return handle == 0 ? 0 : handle;
+}
+
+void exportPreparedStats(const XECPreparedProgramStats& source,
+                         MosaicXECPreparedProgramStats* destination) noexcept {
+    if (!destination)
+        return;
+    *destination = {
+        .source_instructions = source.sourceInstructions,
+        .optimized_fast_operations = source.optimizedFastOperations,
+        .canonical_covered_operations = source.canonicalCoveredOperations,
+        .wave_grouped_operations = source.waveGroupedOperations,
+        .elided_instructions = source.elidedInstructions,
+        .folded_instructions = source.foldedInstructions,
+        .canonical_enabled_regions = source.canonicalEnabledRegions,
+        .maximum_parallel_width = source.maximumParallelWidth,
+        .execution_plan_cache_hit = source.executionPlanCacheHit ? 1U : 0U,
+    };
+}
+
+void exportExecutionTelemetry(const XECPreparedExecutionTelemetry& source,
+                              MosaicXECExecutionTelemetry* destination) noexcept {
+    if (!destination)
+        return;
+    *destination = {
+        .tier = static_cast<uint8_t>(source.tier),
+        .canonical_instructions = source.canonicalInstructions,
+        .fallback_instructions = source.fallbackInstructions,
+        .canonical_entries = source.canonicalEntries,
+        .fallback_segments = source.fallbackSegments,
+    };
+}
+
+}  // namespace
+
+extern "C" int MosaicXECJITActivate(void) {
+    std::unique_lock lifecycleLock(gLifecycleMutex);
+    gActive.store(false, std::memory_order_release);
+    gRegistry.clear();
+    clearPreparedPrograms();
+    gLastError.clear();
+    gActive.store(true, std::memory_order_release);
+    return 1;
+}
+
+extern "C" void MosaicXECJITDeactivate(void) {
+    std::unique_lock lifecycleLock(gLifecycleMutex);
+    gActive.store(false, std::memory_order_release);
+    gRegistry.clear();
+    clearPreparedPrograms();
+    gLastError.clear();
+}
+
+extern "C" int MosaicXECJITIsActive(void) {
+    return gActive.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+extern "C" int MosaicXECJITRegister(
+    void* base, size_t length, uint8_t protection, MosaicXECJITMutation* mutation) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    gLastError.clear();
+    XECVirtualJITMutation nativeMutation;
+    if (!gRegistry.registerRegion(
+            reinterpret_cast<uintptr_t>(base), length, fromRaw(protection),
+            nativeMutation, gLastError))
+        return 0;
+    exportMutation(nativeMutation, mutation);
+    return 1;
+}
+
+extern "C" int MosaicXECJITProtect(
+    void* base, size_t length, uint8_t protection, MosaicXECJITMutation* mutation) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    gLastError.clear();
+    XECVirtualJITMutation nativeMutation;
+    if (!gRegistry.protectRange(
+            reinterpret_cast<uintptr_t>(base), length, fromRaw(protection),
+            nativeMutation, gLastError))
+        return 0;
+    exportMutation(nativeMutation, mutation);
+    return 1;
+}
+
+extern "C" int MosaicXECJITMarkDirty(
+    void* base, size_t length, MosaicXECJITMutation* mutation) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    gLastError.clear();
+    XECVirtualJITMutation nativeMutation;
+    if (!gRegistry.markDirty(
+            reinterpret_cast<uintptr_t>(base), length, nativeMutation, gLastError))
+        return 0;
+    exportMutation(nativeMutation, mutation);
+    return 1;
+}
+
+extern "C" int MosaicXECJITUnregister(void* base, size_t length) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    gLastError.clear();
+    return gRegistry.unregisterRange(
+               reinterpret_cast<uintptr_t>(base), length, gLastError)
+        ? 1
+        : 0;
+}
+
+extern "C" int MosaicXECJITLookup(
+    const void* address, MosaicXECJITRegion* region) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active() || !address || !region)
+        return 0;
+    const auto found = gRegistry.lookup(reinterpret_cast<uintptr_t>(address));
+    if (!found)
+        return 0;
+    *region = {
+        found->base,
+        found->length,
+        toRaw(found->guestProtection),
+        found->generation,
+    };
+    return 1;
+}
+
+extern "C" uint8_t MosaicXECJITHostProtection(uint8_t guestProtection) {
+    uint8_t host = guestProtection & static_cast<uint8_t>(
+        MOSAIC_XEC_GUEST_PROT_READ | MOSAIC_XEC_GUEST_PROT_WRITE);
+    if (guestProtection & MOSAIC_XEC_GUEST_PROT_EXEC)
+        host |= MOSAIC_XEC_GUEST_PROT_READ;
+    return host;
+}
+
+extern "C" int MosaicXECJITPublishXIR(
+    const MosaicXECXIRInstruction* instructions,
+    size_t instructionCount,
+    uint32_t boundaryLiveRegisterMask,
+    MosaicXECJITProgramHandle* program,
+    MosaicXECPreparedProgramStats* stats) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    if (!instructions || instructionCount == 0 || !program) {
+        gLastError = "invalid XIR publish arguments";
+        return 0;
+    }
+
+    try {
+        std::vector<XIRInstruction> source;
+        source.reserve(instructionCount);
+        for (size_t index = 0; index < instructionCount; ++index) {
+            source.push_back({
+                .opcode = instructions[index].opcode,
+                .destination = instructions[index].destination,
+                .source0 = instructions[index].source0,
+                .source1 = instructions[index].source1,
+                .immediate = instructions[index].immediate,
+            });
+        }
+
+        auto prepared = std::make_shared<XECPreparedProgram>();
+        gLastError.clear();
+        if (!gExecutionEngine.prepare(
+                source, *prepared, gLastError,
+                {.boundaryLiveRegisterMask = boundaryLiveRegisterMask,
+                 .enableCanonicalAOT = true,
+                 .enableDispatchlessWaves = true,
+                 .fallbackSliceInstructions = 64}))
+            return 0;
+
+        const MosaicXECJITProgramHandle handle = allocateProgramHandle();
+        if (handle == 0) {
+            gLastError = "XEC prepared-program handle space exhausted";
+            return 0;
+        }
+        {
+            std::unique_lock programLock(gProgramMutex);
+            gPrograms.emplace(handle, prepared);
+        }
+        *program = handle;
+        exportPreparedStats(prepared->stats(), stats);
+        return 1;
+    } catch (...) {
+        gLastError = "failed to allocate XEC prepared program";
+        return 0;
+    }
+}
+
+extern "C" int MosaicXECJITExecuteProgram(
+    MosaicXECJITProgramHandle program,
+    void* memory,
+    size_t memorySize,
+    MosaicXECMachineState* state,
+    uint64_t instructionBudget,
+    MosaicXECExecutionTelemetry* telemetry) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    if (program == 0 || !state || (!memory && memorySize != 0)) {
+        gLastError = "invalid prepared-program execution arguments";
+        return 0;
+    }
+
+    std::shared_ptr<const XECPreparedProgram> prepared;
+    {
+        std::shared_lock programLock(gProgramMutex);
+        const auto found = gPrograms.find(program);
+        if (found == gPrograms.end()) {
+            gLastError = "unknown XEC prepared-program handle";
+            return 0;
+        }
+        prepared = found->second;
+    }
+
+    XECMachineState nativeState{};
+    std::memcpy(&nativeState, state, sizeof(nativeState));
+    XECPreparedExecutionTelemetry nativeTelemetry;
+    const auto result = gExecutionEngine.execute(
+        *prepared,
+        std::span<std::byte>(static_cast<std::byte*>(memory), memorySize),
+        nativeState,
+        instructionBudget,
+        telemetry ? &nativeTelemetry : nullptr);
+    std::memcpy(state, &nativeState, sizeof(nativeState));
+    if (telemetry)
+        exportExecutionTelemetry(nativeTelemetry, telemetry);
+    if (result.status == XECStatus::BackendFailure ||
+        result.status == XECStatus::BackendUnavailable) {
+        gLastError = result.diagnostic.empty()
+            ? "XEC prepared-program backend failure"
+            : result.diagnostic;
+    } else {
+        gLastError.clear();
+    }
+    return 1;
+}
+
+extern "C" int MosaicXECJITReleaseProgram(MosaicXECJITProgramHandle program) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return 0;
+    std::unique_lock programLock(gProgramMutex);
+    if (gPrograms.erase(program) == 0) {
+        gLastError = "unknown XEC prepared-program handle";
+        return 0;
+    }
+    gLastError.clear();
+    return 1;
+}
+
+extern "C" void MosaicXECJITClearPrograms(void) {
+    std::shared_lock lifecycleLock(gLifecycleMutex);
+    if (!active())
+        return;
+    clearPreparedPrograms();
+    gLastError.clear();
+}
+
+extern "C" const char* MosaicXECJITLastError(void) {
+    return gLastError.c_str();
+}
