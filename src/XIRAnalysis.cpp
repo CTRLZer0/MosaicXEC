@@ -52,11 +52,7 @@ XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noe
         case XIROpcode::Move: read(instruction.source0); write(instruction.destination); access.dataflowEligible = true; break;
         case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); access.dataflowEligible = true; break;
-        // These primitives are fully valid XIR but intentionally remain out of
-        // dataflow/wave admission until each optimized tier has an explicit,
-        // contract-tested implementation. Baseline scalar execution is the
-        // correctness authority during this bring-up phase.
-        case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+        case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic32: case XIROpcode::RotateRight32:
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); break;
         case XIROpcode::Load8: case XIROpcode::Load16: case XIROpcode::Load32: case XIROpcode::Load8Signed: case XIROpcode::Load16Signed: case XIROpcode::Load64:
@@ -110,7 +106,7 @@ XIREffect effectsForInstruction(const XIRInstruction& instruction) noexcept {
         case XIROpcode::Nop: break;
         case XIROpcode::MoveImmediate: case XIROpcode::Move:
         case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
-        case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+        case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic32: case XIROpcode::RotateRight32:
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
         case XIROpcode::CompareEqual:
             effects = effects | XIREffect::MayTrap; break;
@@ -134,7 +130,7 @@ XIRProgramProfile analyzeXIR(std::span<const XIRInstruction> program) {
         } else {
             switch (opcode) {
                 case XIROpcode::Add: case XIROpcode::Subtract: case XIROpcode::BitAnd: case XIROpcode::BitOr: case XIROpcode::BitXor: case XIROpcode::ShiftLeft: case XIROpcode::ShiftRight:
-                case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
+                case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic32: case XIROpcode::RotateRight32:
                     ++profile.arithmeticOps; break;
                 case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
                 case XIROpcode::CompareEqual:
