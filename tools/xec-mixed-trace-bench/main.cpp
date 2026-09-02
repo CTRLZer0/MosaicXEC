@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -21,6 +22,7 @@ using namespace mosaic::exec;
 
 volatile uint64_t gSink = 0;
 constexpr uint32_t kExecutionsPerSample = 64;
+constexpr uint32_t kSourceXIR = 256;
 constexpr uint64_t kHashOffset = 1469598103934665603ULL;
 constexpr uint64_t kHashPrime = 1099511628211ULL;
 
@@ -124,20 +126,104 @@ void initialize(XECMachineState& state, uint64_t seed) {
 }
 
 uint64_t checksumState(const XECMachineState& state,
-                       const std::array<std::byte, 8>& memory) {
-    uint64_t memoryValue = 0;
-    for (uint32_t i = 0; i < 8; ++i)
-        memoryValue |= static_cast<uint64_t>(std::to_integer<uint8_t>(memory[i])) << (i * 8U);
-    uint64_t hash = mix(kHashOffset, state.registers[0]);
-    hash = mix(hash, state.registers[1]);
-    hash = mix(hash, state.registers[9]);
-    return mix(hash, memoryValue);
+                       const std::array<std::byte, 8>& memory,
+                       uint32_t liveOutMask) {
+    uint64_t hash = kHashOffset;
+    for (uint32_t reg = 0; reg < 32; ++reg) {
+        if ((liveOutMask & (uint32_t{1} << reg)) != 0)
+            hash = mix(hash, state.registers[reg]);
+    }
+    hash = mix(hash, state.programCounter);
+    hash = mix(hash, state.steps);
+    hash = mix(hash, state.predicate);
+    hash = mix(hash, state.status);
+    for (const auto byte : memory)
+        hash = mix(hash, std::to_integer<uint8_t>(byte));
+    return hash;
 }
 
-void print(const char* name, const BenchResult& result, uint64_t xir) {
+void beginNativeInstruction(XECMachineState& state, uint64_t pc) noexcept {
+    state.programCounter = pc + 1;
+    ++state.steps;
+}
+
+void executeNativeRecurrence(XECMachineState& state, uint64_t& pc,
+                             uint32_t repeats) noexcept {
+    for (uint32_t iteration = 0; iteration < repeats; ++iteration) {
+        const uint64_t r2 = state.registers[0] + state.registers[1];
+        beginNativeInstruction(state, pc++);
+        state.registers[2] = r2;
+        const uint64_t r3 = r2 ^ state.registers[1];
+        beginNativeInstruction(state, pc++);
+        state.registers[3] = r3;
+        const uint64_t r4 = r3 << (state.registers[1] & 63U);
+        beginNativeInstruction(state, pc++);
+        state.registers[4] = r4;
+        const uint64_t r5 = r4 | r2;
+        beginNativeInstruction(state, pc++);
+        state.registers[5] = r5;
+        const uint64_t r6 = r5 - state.registers[1];
+        beginNativeInstruction(state, pc++);
+        state.registers[6] = r6;
+        const uint64_t r7 = r6 & state.registers[0];
+        beginNativeInstruction(state, pc++);
+        state.registers[7] = r7;
+        const uint64_t next0 = r7 + r2;
+        beginNativeInstruction(state, pc++);
+        state.registers[0] = next0;
+        const uint64_t next1 = state.registers[1] ^ state.registers[0];
+        beginNativeInstruction(state, pc++);
+        state.registers[1] = next1;
+    }
+}
+
+void executeNativeReference(XECMachineState& state,
+                            std::array<std::byte, 8>& memory) noexcept {
+    uint64_t pc = 0;
+    for (uint32_t segment = 0; segment < 3; ++segment) {
+        executeNativeRecurrence(state, pc, 8);
+        uint64_t loaded = 0;
+        std::memcpy(&loaded, memory.data() + state.registers[8], sizeof(loaded));
+        beginNativeInstruction(state, pc++);
+        state.registers[9] = loaded;
+        state.registers[9] += state.registers[0];
+        beginNativeInstruction(state, pc++);
+        std::memcpy(memory.data() + state.registers[8], &state.registers[9],
+                    sizeof(state.registers[9]));
+        beginNativeInstruction(state, pc++);
+        state.predicate = state.registers[9] == state.registers[10] ? 1U : 0U;
+        beginNativeInstruction(state, pc++);
+        const uint64_t fallthrough = pc + 1;
+        beginNativeInstruction(state, pc++);
+        if (state.predicate != 0)
+            state.programCounter = fallthrough;
+    }
+    executeNativeRecurrence(state, pc, 6);
+    beginNativeInstruction(state, pc);
+    state.status = static_cast<uint32_t>(XECStatus::Halted);
+}
+
+bool sameState(const XECMachineState& a, const XECMachineState& b,
+               const std::array<std::byte, 8>& aMemory,
+               const std::array<std::byte, 8>& bMemory,
+               uint32_t liveOutMask) noexcept {
+    for (uint32_t reg = 0; reg < 32; ++reg) {
+        if ((liveOutMask & (uint32_t{1} << reg)) != 0 &&
+            a.registers[reg] != b.registers[reg])
+            return false;
+    }
+    return
+           a.programCounter == b.programCounter && a.steps == b.steps &&
+           a.predicate == b.predicate && a.status == b.status &&
+           std::memcmp(aMemory.data(), bMemory.data(), aMemory.size()) == 0;
+}
+
+void print(const char* name, const char* classification,
+           const BenchResult& result, uint64_t xir) {
     const double throughput = result.timing.p50 == 0.0
         ? 0.0 : static_cast<double>(xir) * 1000.0 / result.timing.p50;
-    std::cout << std::left << std::setw(24) << name << std::right
+    std::cout << std::left << std::setw(24) << name
+              << std::setw(14) << classification << std::right
               << std::setw(12) << std::fixed << std::setprecision(2) << result.timing.min
               << std::setw(12) << result.timing.p50
               << std::setw(12) << result.timing.p95
@@ -145,17 +231,24 @@ void print(const char* name, const BenchResult& result, uint64_t xir) {
               << std::setw(12) << result.timing.max
               << std::setw(18) << std::setprecision(1) << throughput << '\n';
 }
+
+double throughputFor(const BenchResult& result, uint64_t xir) noexcept {
+    return result.timing.p50 == 0.0
+        ? 0.0 : static_cast<double>(xir) * 1000.0 / result.timing.p50;
+}
 }
 
 int main(int argc, char** argv) {
     const size_t samples = argc > 1 ? parseCount(argv[1], 5000) : 5000;
     const size_t warmups = argc > 2 ? parseCount(argv[2], 500) : 500;
     const auto source = makeMixedTrace();
-    if (source.size() != 256) {
+    if (source.size() != kSourceXIR) {
         std::cerr << "mixed trace must remain exactly 256 XIR\n";
         return 1;
     }
 
+    // Temporary registers are private to the canonical region; the live-out
+    // mask is the architectural state contract at each prepared boundary.
     constexpr uint32_t liveOut =
         (uint32_t{1} << 0) | (uint32_t{1} << 1) | (uint32_t{1} << 8) |
         (uint32_t{1} << 9) | (uint32_t{1} << 10);
@@ -181,26 +274,60 @@ int main(int argc, char** argv) {
     }
 
     XECReplicatedCPUExecutor replicated;
+    XECPreparedExecutionTelemetry representativeTelemetry{};
     // Semantic cross-check across multiple runtime inputs before timing.
     for (uint64_t seed : {0ULL, 1ULL, 0x123456789ULL, 0xfedcba987ULL}) {
         XECMachineState expected{};
         XECMachineState actual{};
+        XECMachineState native{};
         initialize(expected, seed);
         initialize(actual, seed);
+        initialize(native, seed);
         std::array<std::byte, 8> expectedMemory{};
         std::array<std::byte, 8> actualMemory{};
+        std::array<std::byte, 8> nativeMemory{};
         const auto a = replicated.execute(
             *prepared.compiled(), expectedMemory, expected, source.size());
         XECPreparedExecutionTelemetry telemetry;
         const auto b = engine.execute(
             prepared, actualMemory, actual, source.size(), &telemetry);
+        executeNativeReference(native, nativeMemory);
         if (a.status != XECStatus::Halted || b.status != XECStatus::Halted ||
-            checksumState(expected, expectedMemory) != checksumState(actual, actualMemory) ||
+            native.status != static_cast<uint32_t>(XECStatus::Halted) ||
+            !sameState(expected, actual, expectedMemory, actualMemory, liveOut) ||
+            !sameState(expected, native, expectedMemory, nativeMemory, liveOut) ||
             telemetry.canonicalInstructions != 240 || telemetry.fallbackInstructions != 16 ||
             telemetry.tier != XECPreparedExecutionTier::Hybrid) {
-            std::cerr << "mixed trace semantic/coverage validation failed\n";
+            std::cerr << "mixed trace semantic/coverage validation failed"
+                      << " replicatedStatus=" << static_cast<uint32_t>(a.status)
+                      << " hybridStatus=" << static_cast<uint32_t>(b.status)
+                      << " nativeStatus=" << native.status
+                      << " stateMatch=" << (sameState(expected, actual, expectedMemory, actualMemory, liveOut) ? "true" : "false")
+                      << " nativeMatch=" << (sameState(expected, native, expectedMemory, nativeMemory, liveOut) ? "true" : "false")
+                      << " canonical=" << telemetry.canonicalInstructions
+                      << " fallback=" << telemetry.fallbackInstructions
+                      << " tier=" << static_cast<uint32_t>(telemetry.tier);
+            for (uint32_t reg = 0; reg < 32; ++reg) {
+                if (expected.registers[reg] != actual.registers[reg]) {
+                    std::cerr << " reg" << reg << "=" << expected.registers[reg]
+                              << "/" << actual.registers[reg];
+                    break;
+                }
+            }
+            if (expected.programCounter != actual.programCounter)
+                std::cerr << " pc=" << expected.programCounter << "/"
+                          << actual.programCounter;
+            if (expected.steps != actual.steps)
+                std::cerr << " steps=" << expected.steps << "/" << actual.steps;
+            if (expected.predicate != actual.predicate)
+                std::cerr << " predicate=" << expected.predicate << "/"
+                          << actual.predicate;
+            if (std::memcmp(expectedMemory.data(), actualMemory.data(), expectedMemory.size()) != 0)
+                std::cerr << " memoryMismatch";
+            std::cerr << '\n';
             return 4;
         }
+        representativeTelemetry = telemetry;
     }
 
     const auto replicatedTiming = benchmark(warmups, samples, [&](size_t sample) {
@@ -213,7 +340,7 @@ int main(int argc, char** argv) {
             const auto result = replicated.execute(
                 *prepared.compiled(), memory, state, source.size());
             if (result.status != XECStatus::Halted) std::abort();
-            hash = mix(hash, checksumState(state, memory) ^ execution);
+            hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
         }
         return hash;
     });
@@ -231,15 +358,49 @@ int main(int argc, char** argv) {
             if (result.status != XECStatus::Halted ||
                 telemetry.canonicalInstructions != 240 ||
                 telemetry.fallbackInstructions != 16) std::abort();
-            hash = mix(hash, checksumState(state, memory) ^ execution);
+            hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
         }
         return hash;
     });
 
-    const bool checksumsValid = replicatedTiming.checksum == hybridTiming.checksum;
+    const auto nativeTiming = benchmark(warmups, samples, [&](size_t sample) {
+        uint64_t hash = kHashOffset;
+        for (uint32_t execution = 0; execution < kExecutionsPerSample; ++execution) {
+            const uint64_t seed = sample * kExecutionsPerSample + execution;
+            XECMachineState state{};
+            initialize(state, seed);
+            std::array<std::byte, 8> memory{};
+            executeNativeReference(state, memory);
+            if (state.status != static_cast<uint32_t>(XECStatus::Halted)) std::abort();
+            hash = mix(hash, checksumState(state, memory, liveOut) ^ execution);
+        }
+        return hash;
+    });
+
+    const bool checksumsValid = replicatedTiming.checksum == hybridTiming.checksum &&
+        replicatedTiming.checksum == nativeTiming.checksum;
     const double sourceCoverage =
         100.0 * static_cast<double>(prepared.stats().canonicalCoveredOperations) /
         static_cast<double>(source.size());
+    uint64_t branchCount = 0;
+    uint64_t memoryOperationCount = 0;
+    for (const auto& instruction : source) {
+        if (instruction.opcode == static_cast<uint32_t>(XIROpcode::BranchIf))
+            ++branchCount;
+        if (instruction.opcode == static_cast<uint32_t>(XIROpcode::Load64) ||
+            instruction.opcode == static_cast<uint32_t>(XIROpcode::Store64))
+            ++memoryOperationCount;
+    }
+    uint32_t canonicalLiveInMask = 0;
+    uint32_t canonicalLiveOutMask = 0;
+    for (const auto& region : prepared.compiled()->regions) {
+        canonicalLiveInMask |= region.liveInRegisterMask;
+        canonicalLiveOutMask |= region.liveOutRegisterMask;
+    }
+    const uint64_t runtimeFastOps =
+        representativeTelemetry.canonicalInstructions +
+        representativeTelemetry.dispatchlessInstructions +
+        representativeTelemetry.replicatedInstructions;
 
     std::cout << "MosaicXEC mixed-emulator-trace sourceXIR=" << source.size()
               << " canonicalCovered=" << prepared.stats().canonicalCoveredOperations
@@ -250,15 +411,86 @@ int main(int argc, char** argv) {
               << " warmups=" << warmups << " samples=" << samples << '\n';
     std::cout << "canonicalPlanCoveragePercent=" << coverage.aotCoverage() * 100.0
               << " repeatedMotifCoveragePercent=" << coverage.repeatedMotifCoverage() * 100.0
+              << " sourceXIR=" << prepared.stats().sourceInstructions
+              << " optimizedFastOps=" << prepared.stats().optimizedFastOperations
+              << " elided=" << prepared.stats().elidedInstructions
+              << " folded=" << prepared.stats().foldedInstructions
+              << " runtimeFastOps=" << runtimeFastOps
+              << " canonicalInstructions=" << representativeTelemetry.canonicalInstructions
+              << " dispatchlessInstructions=" << representativeTelemetry.dispatchlessInstructions
+              << " replicatedInstructions=" << representativeTelemetry.replicatedInstructions
+              << " fallbackSegments=" << representativeTelemetry.fallbackSegments
+              << " branchCount=" << branchCount
+              << " memoryOperationCount=" << memoryOperationCount
+              << " liveInMask=0x" << std::hex << canonicalLiveInMask
+              << " liveOutMask=0x" << canonicalLiveOutMask << std::dec
               << " checksumValidation=" << (checksumsValid ? "true" : "false") << '\n';
+    std::cout << "semanticCrossCheck=" << (checksumsValid ? "true" : "false")
+              << " compiler=" << __VERSION__
+              << " buildConfiguration=" << MOSAICXEC_BUILD_CONFIGURATION
+              << " thinLTO=" << (MOSAICXEC_THINLTO ? "true" : "false")
+              << " sourceCommit=" << MOSAICXEC_SOURCE_COMMIT << '\n';
     std::cout << std::left << std::setw(24) << "tier" << std::right
               << std::setw(12) << "min ns" << std::setw(12) << "p50 ns"
               << std::setw(12) << "p95 ns" << std::setw(12) << "p99 ns"
-              << std::setw(12) << "max ns" << std::setw(18) << "M raw XIR/s" << '\n';
-    print("replicated-8", replicatedTiming, source.size());
-    print("hybrid prepared XEC", hybridTiming, source.size());
+              << std::setw(12) << "max ns" << std::setw(18) << "M XIR/s" << '\n';
+    print("replicated-8", "raw dynamic", replicatedTiming, source.size());
+    print("hybrid prepared XEC", "raw dynamic", hybridTiming, source.size());
+    print("native-AOT reference", "equivalent", nativeTiming, source.size());
     std::cout << "replicatedChecksum=" << replicatedTiming.checksum
               << " hybridChecksum=" << hybridTiming.checksum
+              << " nativeChecksum=" << nativeTiming.checksum
+              << " canonicalLatencyOverNative="
+              << (nativeTiming.timing.p50 == 0.0 ? 0.0 :
+                  hybridTiming.timing.p50 / nativeTiming.timing.p50)
+              << " canonicalThroughputFractionOfNative="
+              << (hybridTiming.timing.p50 == 0.0 ? 0.0 :
+                  nativeTiming.timing.p50 / hybridTiming.timing.p50)
               << " valid=" << (checksumsValid ? "true" : "false") << '\n';
+    std::cout << "{\"benchmark\":\"mixed-emulator-trace\",\"sourceXIR\":"
+              << prepared.stats().sourceInstructions
+              << ",\"optimizedFastOps\":" << prepared.stats().optimizedFastOperations
+              << ",\"elided\":" << prepared.stats().elidedInstructions
+              << ",\"folded\":" << prepared.stats().foldedInstructions
+              << ",\"canonicalCoveredOperations\":"
+              << prepared.stats().canonicalCoveredOperations
+              << ",\"canonicalInstructionCount\":"
+              << representativeTelemetry.canonicalInstructions
+              << ",\"dispatchlessInstructionCount\":"
+              << representativeTelemetry.dispatchlessInstructions
+              << ",\"replicatedInstructionCount\":"
+              << representativeTelemetry.replicatedInstructions
+              << ",\"branchCount\":" << branchCount
+              << ",\"memoryOperationCount\":" << memoryOperationCount
+              << ",\"runtimeFastOps\":" << runtimeFastOps
+              << ",\"fallbackSegments\":" << representativeTelemetry.fallbackSegments
+              << ",\"liveInMask\":" << canonicalLiveInMask
+              << ",\"liveOutMask\":" << canonicalLiveOutMask
+              << ",\"timing\":["
+              << "{\"tier\":\"replicated-8\",\"classification\":\"raw dynamic\",\"minNs\":"
+              << replicatedTiming.timing.min << ",\"p50Ns\":" << replicatedTiming.timing.p50
+              << ",\"p95Ns\":" << replicatedTiming.timing.p95 << ",\"p99Ns\":"
+              << replicatedTiming.timing.p99 << ",\"maxNs\":" << replicatedTiming.timing.max
+              << ",\"throughputMXIRs\":" << throughputFor(replicatedTiming, source.size()) << "},"
+              << "{\"tier\":\"hybrid prepared XEC\",\"classification\":\"raw dynamic\",\"minNs\":"
+              << hybridTiming.timing.min << ",\"p50Ns\":" << hybridTiming.timing.p50
+              << ",\"p95Ns\":" << hybridTiming.timing.p95 << ",\"p99Ns\":"
+              << hybridTiming.timing.p99 << ",\"maxNs\":" << hybridTiming.timing.max
+              << ",\"throughputMXIRs\":" << throughputFor(hybridTiming, source.size()) << "},"
+              << "{\"tier\":\"native-AOT reference\",\"classification\":\"equivalent\",\"minNs\":"
+              << nativeTiming.timing.min << ",\"p50Ns\":" << nativeTiming.timing.p50
+              << ",\"p95Ns\":" << nativeTiming.timing.p95 << ",\"p99Ns\":"
+              << nativeTiming.timing.p99 << ",\"maxNs\":" << nativeTiming.timing.max
+              << ",\"throughputMXIRs\":" << throughputFor(nativeTiming, source.size()) << "}]"
+              << ",\"checksumValidation\":" << (checksumsValid ? "true" : "false")
+              << ",\"semanticCrossCheck\":" << (checksumsValid ? "true" : "false")
+              << ",\"valid\":" << (checksumsValid ? "true" : "false")
+              << ",\"sourceCommit\":\""
+#ifdef MOSAICXEC_SOURCE_COMMIT
+              << MOSAICXEC_SOURCE_COMMIT
+#else
+              << "unknown"
+#endif
+              << "\"}\n";
     return checksumsValid ? 0 : 5;
 }

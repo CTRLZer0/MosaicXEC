@@ -99,6 +99,29 @@ int main() {
     assert(MosaicXECJITExecuteProgram(
         handle, memory.data(), memory.size(), &state, 256, &telemetry) == 0);
 
+    // Protection changes are generation changes too: overlapping bound
+    // programs must be removed even when no guest bytes were dirtied.
+    MosaicXECJITProgramHandle protectedHandle = 0;
+    assert(MosaicXECJITPublishXIR(
+        source.data(), source.size(), 0x3U, &protectedHandle, nullptr) == 1);
+    assert(MosaicXECJITBindProgram(
+        protectedHandle, reinterpret_cast<const void*>(guestBase + 0x20U)) == 1);
+    MosaicXECJITMutation protectionChange{};
+    assert(MosaicXECJITProtect(
+        reinterpret_cast<void*>(guestBase), guestLength,
+        MOSAIC_XEC_GUEST_PROT_READ, &protectionChange) == 1);
+    assert(protectionChange.generation != protectionChange.previous_generation);
+    state.status = MOSAIC_XEC_STATUS_RUNNING;
+    assert(MosaicXECJITExecuteProgram(
+        protectedHandle, memory.data(), memory.size(), &state, 256, nullptr) == 0);
+
+    // Restore executable guest metadata before testing an explicit unregister.
+    MosaicXECJITMutation restoreProtection{};
+    assert(MosaicXECJITProtect(
+        reinterpret_cast<void*>(guestBase), guestLength,
+        MOSAIC_XEC_GUEST_PROT_READ | MOSAIC_XEC_GUEST_PROT_EXEC,
+        &restoreProtection) == 1);
+
     // Unbound programs remain available for embeddings that own invalidation.
     MosaicXECJITProgramHandle unbound = 0;
     assert(MosaicXECJITPublishXIR(
@@ -112,8 +135,16 @@ int main() {
         unbound, memory.data(), memory.size(), &unboundState, 256, nullptr) == 1);
     assert(MosaicXECJITReleaseProgram(unbound) == 1);
 
+    MosaicXECJITProgramHandle unregisterHandle = 0;
+    assert(MosaicXECJITPublishXIR(
+        source.data(), source.size(), 0x3U, &unregisterHandle, nullptr) == 1);
+    assert(MosaicXECJITBindProgram(
+        unregisterHandle, reinterpret_cast<const void*>(guestBase + 0x20U)) == 1);
     assert(MosaicXECJITUnregister(
         reinterpret_cast<void*>(guestBase), guestLength) == 1);
+    state.status = MOSAIC_XEC_STATUS_RUNNING;
+    assert(MosaicXECJITExecuteProgram(
+        unregisterHandle, memory.data(), memory.size(), &state, 256, nullptr) == 0);
     MosaicXECJITDeactivate();
     assert(MosaicXECJITIsActive() == 0);
     return 0;

@@ -7,6 +7,7 @@
 #include <mosaic/exec/XECCanonicalCoverage.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace mosaic::exec {
 namespace {
@@ -46,6 +47,24 @@ namespace {
     return 0;
 }
 
+[[nodiscard]] uint64_t saturatingMultiply(uint64_t lhs, uint64_t rhs) noexcept {
+    if (lhs == 0 || rhs == 0)
+        return 0;
+    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    return lhs > maximum / rhs ? maximum : lhs * rhs;
+}
+
+[[nodiscard]] XECCanonicalMotifEvidence evidenceFor(
+    uint32_t regionIndex, uint64_t structuralHash,
+    std::span<const XECCanonicalMotifEvidence> evidence) noexcept {
+    for (const auto& item : evidence) {
+        if ((item.regionIndex == regionIndex && item.structuralHash == structuralHash) ||
+            (item.regionIndex == 0 && item.structuralHash == structuralHash))
+            return item;
+    }
+    return {};
+}
+
 }  // namespace
 
 bool analyzeXECCanonicalCoverage(
@@ -53,7 +72,8 @@ bool analyzeXECCanonicalCoverage(
     const XECCanonicalAOTPlan& aot,
     XECCanonicalCoverageReport& output,
     std::string& diagnostic,
-    uint32_t maximumMotifLength) {
+    uint32_t maximumMotifLength,
+    std::span<const XECCanonicalMotifEvidence> evidence) {
     output = {};
     diagnostic.clear();
     if (canonical.regions.size() != aot.regions.size()) {
@@ -82,6 +102,11 @@ bool analyzeXECCanonicalCoverage(
                 continue;
 
             output.repeatedMotifOperations += region.operationCount;
+            const auto dynamic = evidenceFor(
+                static_cast<uint32_t>(index), region.structuralHash, evidence);
+            const uint64_t priority = saturatingMultiply(
+                saturatingMultiply(dynamic.dynamicFrequency, region.operationCount),
+                dynamic.estimatedSavedHostWork);
             output.candidates.push_back({
                 .structuralHash = region.structuralHash,
                 .regionIndex = static_cast<uint32_t>(index),
@@ -90,12 +115,17 @@ bool analyzeXECCanonicalCoverage(
                 .repetitions = region.operationCount / motifLength,
                 .slotCount = region.slotCount,
                 .alreadyCovered = covered,
+                .dynamicFrequency = dynamic.dynamicFrequency,
+                .estimatedSavedHostWork = dynamic.estimatedSavedHostWork,
+                .priorityScore = priority,
             });
         }
 
         std::sort(output.candidates.begin(), output.candidates.end(),
                   [](const XECCanonicalMotifCandidate& a,
                      const XECCanonicalMotifCandidate& b) {
+                      if (a.priorityScore != b.priorityScore)
+                          return a.priorityScore > b.priorityScore;
                       if (a.alreadyCovered != b.alreadyCovered)
                           return !a.alreadyCovered;
                       if (a.operationCount != b.operationCount)

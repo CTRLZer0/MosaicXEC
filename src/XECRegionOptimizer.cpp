@@ -18,21 +18,6 @@ namespace {
 
 constexpr size_t kRegisterCount = 32;
 
-[[nodiscard]] bool isBinaryALU(XIROpcode opcode) noexcept {
-    switch (opcode) {
-        case XIROpcode::Add:
-        case XIROpcode::Subtract:
-        case XIROpcode::BitAnd:
-        case XIROpcode::BitOr:
-        case XIROpcode::BitXor:
-        case XIROpcode::ShiftLeft:
-        case XIROpcode::ShiftRight:
-            return true;
-        default:
-            return false;
-    }
-}
-
 [[nodiscard]] uint64_t foldBinary(XIROpcode opcode,
                                   uint64_t lhs,
                                   uint64_t rhs) noexcept {
@@ -82,17 +67,20 @@ constexpr size_t kRegisterCount = 32;
 
 void updateKnowledge(const XIRInstruction& instruction,
                      std::array<bool, kRegisterCount>& known,
-                     std::array<uint64_t, kRegisterCount>& values) noexcept {
+                     std::array<uint64_t, kRegisterCount>& values,
+                     std::array<uint32_t, kRegisterCount>& aliases) noexcept {
     const auto opcode = static_cast<XIROpcode>(instruction.opcode);
     switch (opcode) {
         case XIROpcode::MoveImmediate:
             known[instruction.destination] = true;
             values[instruction.destination] = instruction.immediate;
+            aliases[instruction.destination] = instruction.destination;
             break;
         case XIROpcode::Move:
             known[instruction.destination] = known[instruction.source0];
             if (known[instruction.destination])
                 values[instruction.destination] = values[instruction.source0];
+            aliases[instruction.destination] = aliases[instruction.source0];
             break;
         case XIROpcode::Add:
         case XIROpcode::Subtract:
@@ -109,6 +97,7 @@ void updateKnowledge(const XIRInstruction& instruction,
                     values[instruction.source0],
                     values[instruction.source1]);
             }
+            aliases[instruction.destination] = instruction.destination;
             break;
         case XIROpcode::Nop:
         case XIROpcode::Load64:
@@ -124,6 +113,7 @@ void updateKnowledge(const XIRInstruction& instruction,
     const XIRInstruction& instruction,
     const std::array<bool, kRegisterCount>& known,
     const std::array<uint64_t, kRegisterCount>& values,
+    const std::array<uint32_t, kRegisterCount>& aliases,
     XIRInstruction& specialized) noexcept {
     const auto opcode = static_cast<XIROpcode>(instruction.opcode);
     const bool lhsKnown = known[instruction.source0];
@@ -147,7 +137,7 @@ void updateKnowledge(const XIRInstruction& instruction,
             case XIROpcode::BitAnd:
             case XIROpcode::BitOr:
                 specialized = registerMove(
-                    instruction.destination, instruction.source0);
+                    instruction.destination, aliases[instruction.source0]);
                 return true;
             default:
                 break;
@@ -162,7 +152,7 @@ void updateKnowledge(const XIRInstruction& instruction,
             case XIROpcode::BitXor:
                 if (lhs == 0) {
                     specialized = registerMove(
-                        instruction.destination, instruction.source1);
+                        instruction.destination, aliases[instruction.source1]);
                     return true;
                 }
                 break;
@@ -173,7 +163,7 @@ void updateKnowledge(const XIRInstruction& instruction,
                 }
                 if (lhs == std::numeric_limits<uint64_t>::max()) {
                     specialized = registerMove(
-                        instruction.destination, instruction.source1);
+                        instruction.destination, aliases[instruction.source1]);
                     return true;
                 }
                 break;
@@ -191,7 +181,7 @@ void updateKnowledge(const XIRInstruction& instruction,
             case XIROpcode::BitXor:
                 if (rhs == 0) {
                     specialized = registerMove(
-                        instruction.destination, instruction.source0);
+                        instruction.destination, aliases[instruction.source0]);
                     return true;
                 }
                 break;
@@ -202,7 +192,7 @@ void updateKnowledge(const XIRInstruction& instruction,
                 }
                 if (rhs == std::numeric_limits<uint64_t>::max()) {
                     specialized = registerMove(
-                        instruction.destination, instruction.source0);
+                        instruction.destination, aliases[instruction.source0]);
                     return true;
                 }
                 break;
@@ -210,7 +200,7 @@ void updateKnowledge(const XIRInstruction& instruction,
             case XIROpcode::ShiftRight:
                 if ((rhs & 63U) == 0) {
                     specialized = registerMove(
-                        instruction.destination, instruction.source0);
+                        instruction.destination, aliases[instruction.source0]);
                     return true;
                 }
                 break;
@@ -242,6 +232,9 @@ void updateKnowledge(const XIRInstruction& instruction,
 
     std::array<bool, kRegisterCount> known{};
     std::array<uint64_t, kRegisterCount> values{};
+    std::array<uint32_t, kRegisterCount> aliases{};
+    for (uint32_t index = 0; index < kRegisterCount; ++index)
+        aliases[index] = index;
 
     for (size_t index = 0; index < source.size(); ++index) {
         const auto& instruction = source[index];
@@ -269,7 +262,7 @@ void updateKnowledge(const XIRInstruction& instruction,
             case XIROpcode::ShiftLeft:
             case XIROpcode::ShiftRight: {
                 XIRInstruction reduced;
-                if (specializeBinary(instruction, known, values, reduced)) {
+                if (specializeBinary(instruction, known, values, aliases, reduced)) {
                     specialized[index] = reduced;
                     ++foldedCount;
                 }
@@ -284,7 +277,7 @@ void updateKnowledge(const XIRInstruction& instruction,
                 return false;
         }
 
-        updateKnowledge(specialized[index], known, values);
+        updateKnowledge(specialized[index], known, values, aliases);
     }
     return true;
 }

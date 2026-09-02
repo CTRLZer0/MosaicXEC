@@ -9,6 +9,7 @@
 #include <mosaic/exec/XECAdaptiveScheduler.h>
 #include <mosaic/exec/XECExecutor.h>
 #include <mosaic/exec/XECJITBridge.h>
+#include <mosaic/exec/XECVirtualJIT.h>
 #include <mosaic/exec/XECPersistentState.h>
 #include <mosaic/exec/XECTraceMaterializer.h>
 #include <mosaic/exec/XECWorkload.h>

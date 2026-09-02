@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,21 @@ struct XECCanonicalMotifCandidate {
     uint32_t repetitions = 0;
     uint8_t slotCount = 0;
     bool alreadyCovered = false;
+    /// Factual execution evidence supplied by a trace profiler. Zero means
+    /// that no dynamic evidence was available for this structural motif.
+    uint64_t dynamicFrequency = 0;
+    uint64_t estimatedSavedHostWork = 0;
+    uint64_t priorityScore = 0;
+};
+
+struct XECCanonicalMotifEvidence {
+    uint32_t regionIndex = 0;
+    uint64_t structuralHash = 0;
+    uint64_t dynamicFrequency = 0;
+    /// Estimated host work saved by one execution of this motif. This is
+    /// supplied by the trace/front-end profiler, never inferred from a
+    /// benchmark's wall-clock result.
+    uint64_t estimatedSavedHostWork = 0;
 };
 
 struct XECCanonicalCoverageReport {
@@ -59,6 +75,7 @@ struct XECCanonicalCoverageReport {
     const XECCanonicalAOTPlan& aot,
     XECCanonicalCoverageReport& output,
     std::string& diagnostic,
-    uint32_t maximumMotifLength = 16);
+    uint32_t maximumMotifLength = 16,
+    std::span<const XECCanonicalMotifEvidence> evidence = {});
 
 }  // namespace mosaic::exec

@@ -58,5 +58,21 @@ int main() {
     assert(report.candidates[0].repetitions == 8);
     assert(report.candidates[0].operationCount == source.size());
 
+    // Dynamic evidence ranks motifs by frequency × represented operations ×
+    // estimated saved host work, without changing the execution plan.
+    const XECCanonicalMotifEvidence evidence{
+        .regionIndex = report.candidates[0].regionIndex,
+        .structuralHash = report.candidates[0].structuralHash,
+        .dynamicFrequency = 3,
+        .estimatedSavedHostWork = 5,
+    };
+    XECCanonicalCoverageReport ranked;
+    assert(analyzeXECCanonicalCoverage(
+        canonical, aot, ranked, diagnostic, 16, {&evidence, 1}));
+    assert(ranked.candidates.size() == 1);
+    assert(ranked.candidates[0].dynamicFrequency == 3);
+    assert(ranked.candidates[0].estimatedSavedHostWork == 5);
+    assert(ranked.candidates[0].priorityScore == 3 * source.size() * 5);
+
     return 0;
 }

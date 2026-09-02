@@ -6,6 +6,17 @@ option(MOSAICXEC_BUILD_TESTS "Build MosaicXEC contract tests" ON)
 option(MOSAICXEC_BUILD_METAL "Build Apple Metal execution tiers" ${APPLE})
 option(MOSAICXEC_BUILD_BENCHMARKS "Build MosaicXEC benchmark tools" OFF)
 option(MOSAICXEC_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(MOSAICXEC_THINLTO "Build with AppleClang/LLVM ThinLTO" OFF)
+set(MOSAICXEC_SOURCE_COMMIT "unknown" CACHE STRING
+    "Exact MosaicXEC source commit embedded in benchmark metadata")
+
+if(MOSAICXEC_THINLTO)
+    add_compile_options(-flto=thin)
+    add_link_options(-flto=thin)
+    set(MOSAICXEC_THINLTO_VALUE 1)
+else()
+    set(MOSAICXEC_THINLTO_VALUE 0)
+endif()
 
 add_library(mosaicxec_core
     src/XIRAnalysis.cpp
@@ -162,6 +173,10 @@ install(FILES
 function(mosaicxec_add_benchmark target source)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE mosaicxec::core)
+    target_compile_definitions(${target} PRIVATE
+        MOSAICXEC_SOURCE_COMMIT="${MOSAICXEC_SOURCE_COMMIT}"
+        MOSAICXEC_BUILD_CONFIGURATION="${CMAKE_BUILD_TYPE}"
+        MOSAICXEC_THINLTO=${MOSAICXEC_THINLTO_VALUE})
     mosaicxec_warnings(${target})
 endfunction()
 
@@ -183,6 +198,13 @@ endif()
 function(mosaicxec_add_contract target source)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE mosaicxec::core)
+    if(NOT MSVC)
+        # Contract tests intentionally use assertions as executable
+        # preconditions; keep them active in Release builds as well.
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    else()
+        target_compile_options(${target} PRIVATE /UNDEBUG)
+    endif()
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 

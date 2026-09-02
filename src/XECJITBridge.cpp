@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -95,6 +96,9 @@ void clearPreparedPrograms() {
                                  uintptr_t bBase, size_t bLength) noexcept {
     if (aLength == 0 || bLength == 0)
         return false;
+    constexpr uintptr_t kMax = std::numeric_limits<uintptr_t>::max();
+    if (aLength > kMax - aBase || bLength > kMax - bBase)
+        return false;
     const uintptr_t aEnd = aBase + static_cast<uintptr_t>(aLength);
     const uintptr_t bEnd = bBase + static_cast<uintptr_t>(bLength);
     return aBase < bEnd && bBase < aEnd;
@@ -143,7 +147,8 @@ void exportPreparedStats(const XECPreparedProgramStats& source,
         .folded_instructions = source.foldedInstructions,
         .canonical_enabled_regions = source.canonicalEnabledRegions,
         .maximum_parallel_width = source.maximumParallelWidth,
-        .execution_plan_cache_hit = source.executionPlanCacheHit ? 1U : 0U,
+        .execution_plan_cache_hit = static_cast<uint8_t>(
+            source.executionPlanCacheHit ? 1U : 0U),
     };
 }
 
@@ -205,7 +210,9 @@ extern "C" int MosaicXECJITRegister(
 
 extern "C" int MosaicXECJITProtect(
     void* base, size_t length, uint8_t protection, MosaicXECJITMutation* mutation) {
-    std::shared_lock lifecycleLock(gLifecycleMutex);
+    // Serialize region mutation with execution's generation check. This makes
+    // stale bindings fail closed instead of racing into the timed execution.
+    std::unique_lock lifecycleLock(gLifecycleMutex);
     if (!active())
         return 0;
     gLastError.clear();
@@ -222,7 +229,7 @@ extern "C" int MosaicXECJITProtect(
 
 extern "C" int MosaicXECJITMarkDirty(
     void* base, size_t length, MosaicXECJITMutation* mutation) {
-    std::shared_lock lifecycleLock(gLifecycleMutex);
+    std::unique_lock lifecycleLock(gLifecycleMutex);
     if (!active())
         return 0;
     gLastError.clear();
@@ -236,7 +243,7 @@ extern "C" int MosaicXECJITMarkDirty(
 }
 
 extern "C" int MosaicXECJITUnregister(void* base, size_t length) {
-    std::shared_lock lifecycleLock(gLifecycleMutex);
+    std::unique_lock lifecycleLock(gLifecycleMutex);
     if (!active())
         return 0;
     gLastError.clear();

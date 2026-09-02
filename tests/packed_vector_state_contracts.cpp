@@ -45,6 +45,19 @@ void assertSame(const XECMachineState& actual,
     for (uint32_t index = 0; index < 32; ++index)
         assert(actual.registers[index] == expected.registers[index]);
 }
+
+void assertLiveOutSame(const XECMachineState& actual,
+                       const XECMachineState& expected,
+                       uint32_t liveOut) {
+    assert(actual.programCounter == expected.programCounter);
+    assert(actual.steps == expected.steps);
+    assert(actual.predicate == expected.predicate);
+    assert(actual.status == expected.status);
+    for (uint32_t index = 0; index < 32; ++index) {
+        if ((liveOut & (uint32_t{1} << index)) != 0)
+            assert(actual.registers[index] == expected.registers[index]);
+    }
+}
 }
 
 int main() {
@@ -109,8 +122,8 @@ int main() {
     const auto result = simd.executePackedPair(
         *compiled, memory, packed, program.size());
     unpackXECVectorState2(packed, first, second);
-    assertSame(first, expectedFirst);
-    assertSame(second, expectedSecond);
+    assertLiveOutSame(first, expectedFirst, liveOut);
+    assertLiveOutSame(second, expectedSecond, liveOut);
     assert(result.status[0] == XECStatus::BudgetExhausted);
     assert(result.status[1] == XECStatus::BudgetExhausted);
 #if defined(__aarch64__) && defined(__ARM_NEON)
