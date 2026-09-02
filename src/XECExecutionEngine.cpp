@@ -41,7 +41,7 @@ namespace {
     uint32_t& regionIndex) noexcept {
     regionIndex = 0;
     const auto* program = prepared.compiled();
-    if (!program || !prepared.options_.enableDispatchlessWaves ||
+    if (!program || !prepared.options().enableDispatchlessWaves ||
         pc >= program->regionByPC.size())
         return false;
     const uint32_t token = program->regionByPC[pc];
@@ -121,8 +121,6 @@ bool XECExecutionEngine::prepare(
     output.stats_.foldedInstructions = output.compiled_->foldedInstructionCount;
     output.stats_.executionPlanCacheHit = cacheHit;
 
-    // Auxiliary fast paths are opportunistic. Failure to construct one never
-    // makes otherwise-valid XIR unexecutable; the stable replicated path remains.
     if (options.enableCanonicalAOT) {
         std::string localDiagnostic;
         if (buildXECCanonicalKernelPlan(
@@ -232,9 +230,6 @@ XECExecutionResult XECExecutionEngine::execute(
             }
         }
 
-        // Dispatchless execution is deliberately confined to one proven region
-        // so telemetry never attributes the executor's internal replicated
-        // fallback to the dispatchless tier.
         uint32_t dispatchlessRegionIndex = 0;
         const bool useDispatchless =
             dispatchlessRegionAtPC(prepared, pc, dispatchlessRegionIndex) &&
@@ -247,8 +242,9 @@ XECExecutionResult XECExecutionEngine::execute(
             const size_t nextCanonical = nextCanonicalStart(prepared, pc + 1);
             if (nextCanonical > pc && nextCanonical < program.instructions.size())
                 slice = std::min<uint64_t>(slice, nextCanonical - pc);
-            if (prepared.options_.fallbackSliceInstructions != 0)
-                slice = std::min<uint64_t>(slice, prepared.options_.fallbackSliceInstructions);
+            if (prepared.options().fallbackSliceInstructions != 0)
+                slice = std::min<uint64_t>(
+                    slice, prepared.options().fallbackSliceInstructions);
             slice = std::max<uint64_t>(slice, 1);
         }
 
