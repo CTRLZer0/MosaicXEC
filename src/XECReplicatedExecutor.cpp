@@ -64,6 +64,21 @@ namespace {
             case XIROpcode::CompareEqual:                                              \
             case XIROpcode::BranchIf:                                                  \
             case XIROpcode::Halt:                                                      \
+            case XIROpcode::Load8:                                                     \
+            case XIROpcode::Load16:                                                    \
+            case XIROpcode::Load32:                                                    \
+            case XIROpcode::Load8Signed:                                               \
+            case XIROpcode::Load16Signed:                                              \
+            case XIROpcode::Store8:                                                    \
+            case XIROpcode::Store16:                                                   \
+            case XIROpcode::Store32:                                                   \
+            case XIROpcode::Multiply:                                                  \
+            case XIROpcode::ShiftRightArithmetic:                                      \
+            case XIROpcode::RotateRight32:                                             \
+            case XIROpcode::SetEqual:                                                  \
+            case XIROpcode::SetNotEqual:                                               \
+            case XIROpcode::SetLessUnsigned:                                           \
+            case XIROpcode::SetLessSigned:                                             \
                 break;                                                                  \
         }                                                                               \
     } while (false)
@@ -76,9 +91,6 @@ void executeReplicatedRegion(const XECCompiledProgram& program,
     uint32_t remaining = region.operationCount;
     uint64_t* const registers = state.registers;
 
-    // These eight source-level switch statements are deliberately replicated.
-    // They give the hardware branch predictor independent dispatch sites while
-    // amortizing the loop/control overhead over eight optimized operations.
     while (remaining >= kXECReplicatedDispatchWidth) {
         XEC_REPLICATED_DISPATCH(operation[0], registers);
         XEC_REPLICATED_DISPATCH(operation[1], registers);
@@ -92,8 +104,6 @@ void executeReplicatedRegion(const XECCompiledProgram& program,
         remaining -= kXECReplicatedDispatchWidth;
     }
 
-    // Tail dispatch is outside the steady-state eight-wide loop and is bounded
-    // to at most seven operations.
     while (remaining != 0) {
         XEC_REPLICATED_DISPATCH(*operation++, registers);
         --remaining;
@@ -161,8 +171,8 @@ XECExecutionResult XECReplicatedCPUExecutor::execute(
             }
         }
 
-        // Memory, control flow, constant regions and partial budgets retain the
-        // stable baseline semantics.
+        // Memory, control flow, new guest primitives, constant regions and
+        // partial budgets retain the stable baseline semantics.
         return baseline.execute(program, memory, state, remainingBudget);
     }
 

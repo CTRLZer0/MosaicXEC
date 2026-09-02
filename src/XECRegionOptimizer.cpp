@@ -105,6 +105,21 @@ void updateKnowledge(const XIRInstruction& instruction,
         case XIROpcode::CompareEqual:
         case XIROpcode::BranchIf:
         case XIROpcode::Halt:
+        case XIROpcode::Load8:
+        case XIROpcode::Load16:
+        case XIROpcode::Load32:
+        case XIROpcode::Load8Signed:
+        case XIROpcode::Load16Signed:
+        case XIROpcode::Store8:
+        case XIROpcode::Store16:
+        case XIROpcode::Store32:
+        case XIROpcode::Multiply:
+        case XIROpcode::ShiftRightArithmetic:
+        case XIROpcode::RotateRight32:
+        case XIROpcode::SetEqual:
+        case XIROpcode::SetNotEqual:
+        case XIROpcode::SetLessUnsigned:
+        case XIROpcode::SetLessSigned:
             break;
     }
 }
@@ -274,6 +289,21 @@ void updateKnowledge(const XIRInstruction& instruction,
             case XIROpcode::CompareEqual:
             case XIROpcode::BranchIf:
             case XIROpcode::Halt:
+            case XIROpcode::Load8:
+            case XIROpcode::Load16:
+            case XIROpcode::Load32:
+            case XIROpcode::Load8Signed:
+            case XIROpcode::Load16Signed:
+            case XIROpcode::Store8:
+            case XIROpcode::Store16:
+            case XIROpcode::Store32:
+            case XIROpcode::Multiply:
+            case XIROpcode::ShiftRightArithmetic:
+            case XIROpcode::RotateRight32:
+            case XIROpcode::SetEqual:
+            case XIROpcode::SetNotEqual:
+            case XIROpcode::SetLessUnsigned:
+            case XIROpcode::SetLessSigned:
                 return false;
         }
 
@@ -314,8 +344,6 @@ bool optimizeXECCompiledRegions(XECCompiledProgram& program,
             }
 
             if (region.constant) {
-                // Constant regions already represent the strongest safe form:
-                // only final architectural register patches execute at runtime.
                 if (region.patchCount <= region.instructionCount)
                     totalElided += region.instructionCount - region.patchCount;
                 continue;
@@ -330,9 +358,6 @@ bool optimizeXECCompiledRegions(XECCompiledProgram& program,
                 return false;
             }
 
-            // Run the existing liveness engine *after* specialization. Constant
-            // and algebraic folding can sever dependencies and expose additional
-            // dead writes that a pass over the original XIR cannot see.
             const auto liveness = buildXIRLivenessPlan(
                 specialized,
                 {

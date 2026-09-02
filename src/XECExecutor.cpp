@@ -9,6 +9,8 @@
  * bookkeeping out of the per-XIR path. Fully constant pure regions collapse to
  * final register patches. No runtime CPU machine code is generated.
  * Changelog:
+ * - 2026-09-02: add exact scalar semantics for guest-neutral narrow memory,
+ *   multiply, arithmetic shift, rotate and value-producing compare primitives.
  * - 2026-09-01: add validated pure-region fusion and constant-region collapse.
  * - 2026-09-01: generalize signed superinstructions across ALU, memory and compare/branch families.
  * - 2026-08-31: initial scalar and two three-op superinstruction paths.
@@ -18,6 +20,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #include <mosaic/exec/XIRAnalysis.h>
@@ -38,19 +41,33 @@ constexpr size_t kMinimumPureRegionLength = 4;
     return true;
 }
 
-[[nodiscard]] bool validMemoryRange(uint64_t address, size_t memorySize) noexcept {
+[[nodiscard]] bool validMemoryRange(uint64_t address,
+                                    size_t memorySize,
+                                    size_t width) noexcept {
     if (address > memorySize) return false;
-    return memorySize - static_cast<size_t>(address) >= sizeof(uint64_t);
+    return memorySize - static_cast<size_t>(address) >= width;
 }
 
-[[nodiscard]] uint64_t load64(std::span<const std::byte> memory, uint64_t address) noexcept {
-    uint64_t value = 0;
-    std::memcpy(&value, memory.data() + static_cast<size_t>(address), sizeof(value));
+template <typename T>
+[[nodiscard]] T loadScalar(std::span<const std::byte> memory, uint64_t address) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T value{};
+    std::memcpy(&value, memory.data() + static_cast<size_t>(address), sizeof(T));
     return value;
 }
 
+template <typename T>
+void storeScalar(std::span<std::byte> memory, uint64_t address, T value) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::memcpy(memory.data() + static_cast<size_t>(address), &value, sizeof(T));
+}
+
+[[nodiscard]] uint64_t load64(std::span<const std::byte> memory, uint64_t address) noexcept {
+    return loadScalar<uint64_t>(memory, address);
+}
+
 void store64(std::span<std::byte> memory, uint64_t address, uint64_t value) noexcept {
-    std::memcpy(memory.data() + static_cast<size_t>(address), &value, sizeof(value));
+    storeScalar<uint64_t>(memory, address, value);
 }
 
 [[nodiscard]] XECStatus statusFromState(const XECMachineState& state) noexcept {
@@ -104,6 +121,33 @@ void beginInstruction(XECMachineState& state, uint64_t pc) noexcept {
         case XIROpcode::ShiftLeft: return lhs << (rhs & 63U);
         case XIROpcode::ShiftRight: return lhs >> (rhs & 63U);
         default: return 0;
+    }
+}
+
+[[nodiscard]] uint64_t executeGuestBinary(XIROpcode opcode,
+                                          uint64_t lhs,
+                                          uint64_t rhs) noexcept {
+    switch (opcode) {
+        case XIROpcode::Multiply:
+            return lhs * rhs;
+        case XIROpcode::ShiftRightArithmetic:
+            return static_cast<uint64_t>(static_cast<int64_t>(lhs) >> (rhs & 63U));
+        case XIROpcode::RotateRight32: {
+            const uint32_t value = static_cast<uint32_t>(lhs);
+            const uint32_t shift = static_cast<uint32_t>(rhs) & 31U;
+            if (shift == 0) return value;
+            return static_cast<uint32_t>((value >> shift) | (value << (32U - shift)));
+        }
+        case XIROpcode::SetEqual:
+            return lhs == rhs ? 1U : 0U;
+        case XIROpcode::SetNotEqual:
+            return lhs != rhs ? 1U : 0U;
+        case XIROpcode::SetLessUnsigned:
+            return lhs < rhs ? 1U : 0U;
+        case XIROpcode::SetLessSigned:
+            return static_cast<int64_t>(lhs) < static_cast<int64_t>(rhs) ? 1U : 0U;
+        default:
+            return 0;
     }
 }
 
@@ -249,6 +293,21 @@ void executePureRegion(const XECCompiledProgram& program,
             case XIROpcode::CompareEqual:
             case XIROpcode::BranchIf:
             case XIROpcode::Halt:
+            case XIROpcode::Load8:
+            case XIROpcode::Load16:
+            case XIROpcode::Load32:
+            case XIROpcode::Load8Signed:
+            case XIROpcode::Load16Signed:
+            case XIROpcode::Store8:
+            case XIROpcode::Store16:
+            case XIROpcode::Store32:
+            case XIROpcode::Multiply:
+            case XIROpcode::ShiftRightArithmetic:
+            case XIROpcode::RotateRight32:
+            case XIROpcode::SetEqual:
+            case XIROpcode::SetNotEqual:
+            case XIROpcode::SetLessUnsigned:
+            case XIROpcode::SetLessSigned:
                 break;
         }
     }
@@ -314,32 +373,116 @@ void executeConstantRegion(const XECCompiledProgram& program,
                 opcode, state.registers[op.source0], state.registers[op.source1]);
             return true;
         }
+        case XIROpcode::Multiply:
+        case XIROpcode::ShiftRightArithmetic:
+        case XIROpcode::RotateRight32:
+        case XIROpcode::SetEqual:
+        case XIROpcode::SetNotEqual:
+        case XIROpcode::SetLessUnsigned:
+        case XIROpcode::SetLessSigned: {
+            if (!validRegister(op.destination) || !validRegister(op.source0) ||
+                !validRegister(op.source1)) {
+                setStatus(state, XECStatus::InvalidRegister);
+                return false;
+            }
+            state.registers[op.destination] = executeGuestBinary(
+                static_cast<XIROpcode>(op.opcode),
+                state.registers[op.source0], state.registers[op.source1]);
+            return true;
+        }
+        case XIROpcode::Load8:
+        case XIROpcode::Load16:
+        case XIROpcode::Load32:
+        case XIROpcode::Load8Signed:
+        case XIROpcode::Load16Signed:
         case XIROpcode::Load64: {
             if (!validRegister(op.destination) || !validRegister(op.source0)) {
                 setStatus(state, XECStatus::InvalidRegister);
                 return false;
             }
+            const auto opcode = static_cast<XIROpcode>(op.opcode);
+            size_t width = sizeof(uint64_t);
+            if (opcode == XIROpcode::Load8 || opcode == XIROpcode::Load8Signed)
+                width = sizeof(uint8_t);
+            else if (opcode == XIROpcode::Load16 || opcode == XIROpcode::Load16Signed)
+                width = sizeof(uint16_t);
+            else if (opcode == XIROpcode::Load32)
+                width = sizeof(uint32_t);
+
             uint64_t address = 0;
             if (!addAddress(state.registers[op.source0], op.immediate, address) ||
-                !validMemoryRange(address, memory.size())) {
+                !validMemoryRange(address, memory.size(), width)) {
                 setStatus(state, XECStatus::InvalidMemoryAccess);
                 return false;
             }
-            state.registers[op.destination] = load64(memory, address);
+
+            switch (opcode) {
+                case XIROpcode::Load8:
+                    state.registers[op.destination] = loadScalar<uint8_t>(memory, address);
+                    break;
+                case XIROpcode::Load16:
+                    state.registers[op.destination] = loadScalar<uint16_t>(memory, address);
+                    break;
+                case XIROpcode::Load32:
+                    state.registers[op.destination] = loadScalar<uint32_t>(memory, address);
+                    break;
+                case XIROpcode::Load8Signed:
+                    state.registers[op.destination] = static_cast<uint64_t>(
+                        static_cast<int64_t>(loadScalar<int8_t>(memory, address)));
+                    break;
+                case XIROpcode::Load16Signed:
+                    state.registers[op.destination] = static_cast<uint64_t>(
+                        static_cast<int64_t>(loadScalar<int16_t>(memory, address)));
+                    break;
+                case XIROpcode::Load64:
+                    state.registers[op.destination] = load64(memory, address);
+                    break;
+                default:
+                    break;
+            }
             return true;
         }
+        case XIROpcode::Store8:
+        case XIROpcode::Store16:
+        case XIROpcode::Store32:
         case XIROpcode::Store64: {
             if (!validRegister(op.source0) || !validRegister(op.source1)) {
                 setStatus(state, XECStatus::InvalidRegister);
                 return false;
             }
+            const auto opcode = static_cast<XIROpcode>(op.opcode);
+            size_t width = sizeof(uint64_t);
+            if (opcode == XIROpcode::Store8)
+                width = sizeof(uint8_t);
+            else if (opcode == XIROpcode::Store16)
+                width = sizeof(uint16_t);
+            else if (opcode == XIROpcode::Store32)
+                width = sizeof(uint32_t);
+
             uint64_t address = 0;
             if (!addAddress(state.registers[op.source0], op.immediate, address) ||
-                !validMemoryRange(address, memory.size())) {
+                !validMemoryRange(address, memory.size(), width)) {
                 setStatus(state, XECStatus::InvalidMemoryAccess);
                 return false;
             }
-            store64(memory, address, state.registers[op.source1]);
+
+            const uint64_t value = state.registers[op.source1];
+            switch (opcode) {
+                case XIROpcode::Store8:
+                    storeScalar<uint8_t>(memory, address, static_cast<uint8_t>(value));
+                    break;
+                case XIROpcode::Store16:
+                    storeScalar<uint16_t>(memory, address, static_cast<uint16_t>(value));
+                    break;
+                case XIROpcode::Store32:
+                    storeScalar<uint32_t>(memory, address, static_cast<uint32_t>(value));
+                    break;
+                case XIROpcode::Store64:
+                    store64(memory, address, value);
+                    break;
+                default:
+                    break;
+            }
             return true;
         }
         case XIROpcode::CompareEqual:
@@ -393,7 +536,7 @@ void executeConstantRegion(const XECCompiledProgram& program,
     beginInstruction(state, pc);
     uint64_t loadAddress = 0;
     if (!addAddress(state.registers[load.source0], load.immediate, loadAddress) ||
-        !validMemoryRange(loadAddress, memory.size())) {
+        !validMemoryRange(loadAddress, memory.size(), sizeof(uint64_t))) {
         setStatus(state, XECStatus::InvalidMemoryAccess);
         return false;
     }
@@ -405,7 +548,7 @@ void executeConstantRegion(const XECCompiledProgram& program,
     beginInstruction(state, pc + 2);
     uint64_t storeAddress = 0;
     if (!addAddress(state.registers[store.source0], store.immediate, storeAddress) ||
-        !validMemoryRange(storeAddress, memory.size())) {
+        !validMemoryRange(storeAddress, memory.size(), sizeof(uint64_t))) {
         setStatus(state, XECStatus::InvalidMemoryAccess);
         return false;
     }
