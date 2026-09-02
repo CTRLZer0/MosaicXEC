@@ -71,6 +71,17 @@ struct XECCanonicalAOTPackedResult {
 
 class XECCanonicalAOTCPUExecutor {
 public:
+    /// Executes one already-selected canonical region without converting a
+    /// successful region boundary into BudgetExhausted. Prepared trace engines
+    /// use this entry to keep architectural state logically resident while
+    /// crossing multiple AOT/memory/control segments. It never falls back.
+    [[nodiscard]] bool executeRegion(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        uint32_t regionIndex,
+        XECMachineState& state) const noexcept;
+
     /// Single-context dispatchless execution with canonical live-ins pinned in
     /// host locals/registers. Unsupported regions fall back to replicated-8.
     [[nodiscard]] XECExecutionResult execute(
