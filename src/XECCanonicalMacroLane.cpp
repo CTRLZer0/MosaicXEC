@@ -99,6 +99,16 @@ struct XECCanonicalMacroLanePool::Impl {
         try {
             for (uint32_t index = 0; index < kXECCanonicalMacroLaneCount; ++index)
                 workers[index] = std::thread([this, index] { workerLoop(index); });
+
+            // First-dispatch barrier. A worker must install its local observed
+            // epoch before the constructor returns; otherwise it could start
+            // after generation 1 is published, sample 1 as its initial value,
+            // and wait forever for generation 2.
+            uint32_t ready = readyWorkers.load(std::memory_order_acquire);
+            while (ready != kXECCanonicalMacroLaneCount) {
+                readyWorkers.wait(ready, std::memory_order_relaxed);
+                ready = readyWorkers.load(std::memory_order_acquire);
+            }
         } catch (...) {
             stopping.store(true, std::memory_order_release);
             generation.fetch_add(1, std::memory_order_release);
@@ -146,7 +156,13 @@ struct XECCanonicalMacroLanePool::Impl {
     }
 
     void workerLoop(uint32_t lane) noexcept {
-        uint64_t observed = generation.load(std::memory_order_acquire);
+        // Generation is initialized to zero. Do not sample the shared generation
+        // here: a late-starting worker sampling the first published epoch is the
+        // lost-first-dispatch race guarded by readyWorkers.
+        uint64_t observed = 0;
+        readyWorkers.fetch_add(1, std::memory_order_release);
+        readyWorkers.notify_all();
+
         XECCanonicalAOTCPUExecutor executor;
         for (;;) {
             const uint64_t current = generation.load(std::memory_order_acquire);
@@ -209,6 +225,7 @@ struct XECCanonicalMacroLanePool::Impl {
     std::array<XECCanonicalMacroLaneResult, kXECCanonicalMacroLaneCount> laneResults{};
     std::array<Completion, kXECCanonicalMacroLaneCount> completions{};
     std::atomic<uint64_t> generation{0};
+    std::atomic<uint32_t> readyWorkers{0};
     std::atomic<bool> stopping{false};
     std::atomic_flag dispatching = ATOMIC_FLAG_INIT;
 };
