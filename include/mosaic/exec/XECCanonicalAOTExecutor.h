@@ -19,6 +19,7 @@
 
 #include <mosaic/exec/XECCanonicalKernelPlan.h>
 #include <mosaic/exec/XECVectorBackend.h>
+#include <mosaic/exec/XECVectorBatchState.h>
 #include <mosaic/exec/XECVectorState.h>
 
 namespace mosaic::exec {
@@ -56,6 +57,18 @@ struct XECCanonicalAOTPackedResult {
 
     [[nodiscard]] bool usedVectorBackend() const noexcept {
         return backend != XECVectorBackend::Scalar;
+    }
+};
+
+struct XECCanonicalAOTBatchResult {
+    XECVectorBackend backend = XECVectorBackend::Scalar;
+    std::array<XECStatus, kXECVectorBatchMaxContexts> status = {};
+    uint64_t kernelCoveredInstructionsPerContext = 0;
+    uint32_t contextCount = 0;
+    uint32_t vectorCount = 0;
+
+    [[nodiscard]] bool usedVectorBackend() const noexcept {
+        return backend != XECVectorBackend::Scalar && vectorCount != 0;
     }
 };
 
@@ -101,6 +114,18 @@ public:
         const XECCanonicalAOTPlan& plan,
         std::span<std::byte> memory,
         XECVectorMachineState2& state,
+        uint64_t instructionBudget) const;
+
+    /// Multi-vector canonical execution. Contexts remain in persistent SoA form;
+    /// every adjacent context pair maps to one 128-bit vector. Widths 2/4/6/8
+    /// use 1/2/3/4 independent vectors interleaved inside each recurrence step,
+    /// exposing host ILP while amortizing one executor entry across the batch.
+    [[nodiscard]] XECCanonicalAOTBatchResult executePackedBatch(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        std::span<std::byte> memory,
+        XECVectorBatchState& state,
         uint64_t instructionBudget) const;
 };
 
