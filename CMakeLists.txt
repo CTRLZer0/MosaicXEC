@@ -25,6 +25,8 @@ add_library(mosaicxec_core
     src/XECWaveKernelPlan.cpp
     src/XECCanonicalKernelPlan.cpp
     src/XECCanonicalAOTExecutor.cpp
+    src/XECCanonicalCoverage.cpp
+    src/XECExecutionEngine.cpp
     src/XECVectorState.cpp
     src/XECVectorKernelExecutor.cpp
     src/XECPackedSIMDExecutor.cpp
@@ -234,6 +236,14 @@ if(MOSAICXEC_BUILD_TESTS)
     add_executable(mosaicxec_canonical_aot_executor_contracts tests/canonical_aot_executor_contracts.cpp)
     target_link_libraries(mosaicxec_canonical_aot_executor_contracts PRIVATE mosaicxec::core)
     add_test(NAME mosaicxec_canonical_aot_executor_contracts COMMAND mosaicxec_canonical_aot_executor_contracts)
+
+    add_executable(mosaicxec_canonical_coverage_contracts tests/canonical_coverage_contracts.cpp)
+    target_link_libraries(mosaicxec_canonical_coverage_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_canonical_coverage_contracts COMMAND mosaicxec_canonical_coverage_contracts)
+
+    add_executable(mosaicxec_execution_engine_contracts tests/execution_engine_contracts.cpp)
+    target_link_libraries(mosaicxec_execution_engine_contracts PRIVATE mosaicxec::core)
+    add_test(NAME mosaicxec_execution_engine_contracts COMMAND mosaicxec_execution_engine_contracts)
 
     add_executable(mosaicxec_packed_vector_state_contracts tests/packed_vector_state_contracts.cpp)
     target_link_libraries(mosaicxec_packed_vector_state_contracts PRIVATE mosaicxec::core)
