@@ -43,7 +43,6 @@ struct XECPreparedTraceSegment {
     XECPreparedTraceSegmentKind kind = XECPreparedTraceSegmentKind::ReplicatedSpan;
     uint32_t startPC = 0;
     uint32_t instructionCount = 0;
-    /// Canonical/dispatchless region index when the segment is region-backed.
     uint32_t regionIndex = 0;
 };
 
@@ -52,6 +51,7 @@ struct XECPreparedProgramOptions {
     bool enableCanonicalAOT = true;
     bool enableDispatchlessWaves = true;
     bool enablePreparedTraceFastPath = true;
+    bool enableTraceRegisterResidency = true;
     /// Maximum number of uncovered instructions executed before XEC regains
     /// control and re-checks for a prepared fast segment. Zero means unbounded.
     uint32_t fallbackSliceInstructions = 64;
@@ -69,6 +69,7 @@ struct XECPreparedProgramStats {
     uint32_t canonicalEnabledRegions = 0;
     uint32_t maximumParallelWidth = 0;
     uint32_t preparedTraceSegments = 0;
+    uint32_t traceResidentRegisterMask = 0;
     bool executionPlanCacheHit = false;
 
     [[nodiscard]] double canonicalCoverage() const noexcept {
@@ -98,6 +99,8 @@ struct XECPreparedExecutionTelemetry {
     uint32_t dispatchlessEntries = 0;
     uint32_t replicatedEntries = 0;
     uint32_t fallbackSegments = 0;
+    uint32_t residentRegisterMask = 0;
+    uint32_t residentFlushes = 0;
 };
 
 class XECPreparedProgram {
@@ -128,11 +131,9 @@ private:
     std::vector<XECPreparedTraceSegment> traceSegments_;
     /// Zero means no prepared segment starts at this PC; otherwise index + 1.
     std::vector<uint32_t> traceSegmentByPC_;
+    uint32_t traceResidentRegisterMask_ = 0;
 };
 
-/// Reusable facade intended to be the default embedding API. A frontend lowers
-/// guest work to XIR and calls prepare(); execution-tier details remain inside
-/// XEC rather than leaking into every emulator/runtime integration.
 class XECExecutionEngine {
 public:
     explicit XECExecutionEngine(XECExecutionPlanCacheLimits limits = {});
