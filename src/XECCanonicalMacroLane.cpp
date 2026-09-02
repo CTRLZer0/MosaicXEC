@@ -131,8 +131,12 @@ struct XECCanonicalMacroLanePool::Impl {
 
     void idleWait(uint32_t workerIndex, uint64_t observed) noexcept {
         auto& epoch = workerEpochs[workerIndex].generation;
-        if (options.waitMode == XECCanonicalMacroLaneWaitMode::Spin) {
+        const bool maySpin =
+            options.waitMode == XECCanonicalMacroLaneWaitMode::Spin &&
+            spinEnabled[workerIndex].load(std::memory_order_acquire);
+        if (maySpin) {
             while (!stopping.load(std::memory_order_acquire) &&
+                   spinEnabled[workerIndex].load(std::memory_order_acquire) &&
                    epoch.load(std::memory_order_acquire) == observed) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
             }
@@ -279,6 +283,7 @@ struct XECCanonicalMacroLanePool::Impl {
     XECCanonicalMacroLanePoolOptions options{};
     std::array<std::thread, kXECCanonicalMacroLanePersistentWorkerCount> workers{};
     std::array<EpochSlot, kXECCanonicalMacroLanePersistentWorkerCount> workerEpochs{};
+    std::array<std::atomic<bool>, kXECCanonicalMacroLanePersistentWorkerCount> spinEnabled{};
     std::array<Payload, kXECCanonicalMacroLaneCount> payloads{};
     std::array<ResultSlot, kXECCanonicalMacroLaneCount> laneResults{};
     std::array<Completion, kXECCanonicalMacroLaneCount> completions{};
@@ -325,14 +330,18 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
         ~DispatchGuard() { flag.clear(std::memory_order_release); }
     } guard{impl_->dispatching};
 
-    std::array<bool, kAdmissionPathCacheEntries> pinnedPaths{};
-    for (uint32_t logicalLane = 0; logicalLane < kXECCanonicalMacroLaneCount;
-         ++logicalLane) {
-        impl_->laneResults[logicalLane].value = {};
-        impl_->payloads[logicalLane] = {};
+    // Spin mode is adaptive to the requested width: only workers that actually
+    // own a peer lane remain active between epochs. Others park and stop
+    // competing for CPU resources until a wider dispatch needs them.
+    for (uint32_t worker = 0;
+         worker < kXECCanonicalMacroLanePersistentWorkerCount; ++worker) {
+        const bool active = (worker + 1U) < submissions.size();
+        impl_->spinEnabled[worker].store(active, std::memory_order_release);
     }
 
+    std::array<bool, kAdmissionPathCacheEntries> pinnedPaths{};
     for (size_t logicalLane = 0; logicalLane < submissions.size(); ++logicalLane) {
+        impl_->laneResults[logicalLane].value = {};
         const auto& submission = submissions[logicalLane];
         if (!submission.states || submission.stateCount == 0 ||
             submission.stateCount > std::numeric_limits<uint32_t>::max()) {
@@ -349,9 +358,6 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
         const uint32_t contextCount = first.contextCount;
         const uint64_t startPC = first.programCounter[0];
 
-        // A macro-lane is a homogeneous canonical queue. Per-lane lockstep is
-        // checked by the exact executor immediately before execution; here we
-        // only prove that every batch belongs to the same prepared path/width.
         for (size_t index = 0; index < submission.stateCount; ++index) {
             const XECVectorBatchState& state = submission.states[index];
             if (!state.validContextCount() || state.contextCount != contextCount ||
@@ -402,9 +408,6 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
     } else {
         std::array<uint64_t, kXECCanonicalMacroLanePersistentWorkerCount> targets{};
 
-        // Publish only active peer lanes. x2 wakes one worker, x3 two, x4 three;
-        // inactive peers remain in their wait loop and are not part of the
-        // completion barrier for this dispatch.
         for (uint32_t logicalLane = 1;
              logicalLane < submissions.size(); ++logicalLane) {
             const uint32_t workerIndex = logicalLane - 1U;
