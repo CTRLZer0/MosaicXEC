@@ -7,9 +7,11 @@
 #include <mosaic/exec/XECCanonicalMacroLane.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <new>
+#include <string>
 #include <thread>
 
 #if defined(__APPLE__)
@@ -19,6 +21,8 @@
 
 namespace mosaic::exec {
 namespace {
+
+inline constexpr size_t kAdmissionPathCacheEntries = 8;
 
 [[nodiscard]] bool plansMatch(const XECCompiledProgram& program,
                               const XECCanonicalKernelPlan& canonical,
@@ -35,49 +39,17 @@ namespace {
     return true;
 }
 
-/// Macro-lanes currently admit only regions represented by the bounded pure
-/// canonical catalog. This prevents a parallel worker from silently entering a
-/// scalar fallback that might touch shared guest memory without ownership.
-[[nodiscard]] bool canonicalOnlyForBudget(
-    const XECCompiledProgram& program,
-    const XECCanonicalKernelPlan& canonical,
-    const XECCanonicalAOTPlan& plan,
-    const XECVectorBatchState& state,
-    uint64_t instructionBudget) noexcept {
-    if (!plansMatch(program, canonical, plan) || program.empty() ||
-        program.regionByPC.size() != program.instructions.size() ||
-        !state.validContextCount() || !state.lockstep() || instructionBudget == 0 ||
-        state.status[0] != static_cast<uint32_t>(XECStatus::Running))
-        return false;
-
-    uint64_t consumed = 0;
-    uint64_t pc = state.programCounter[0];
-    while (consumed < instructionBudget) {
-        if (pc >= program.instructions.size())
-            return false;
-        const uint32_t token = program.regionByPC[static_cast<size_t>(pc)];
-        if (token == 0 || token > program.regions.size() ||
-            token > canonical.regions.size() || token > plan.regions.size())
-            return false;
-        const uint32_t regionIndex = token - 1U;
-        const auto& region = program.regions[regionIndex];
-        const auto& canonicalRegion = canonical.regions[regionIndex];
-        const auto& planned = plan.regions[regionIndex];
-        if (!canonicalRegion.enabled || !planned.enabled ||
-            planned.kind == XECCanonicalAOTKernelKind::None ||
-            region.startPC != pc || region.instructionCount == 0 ||
-            region.instructionCount > instructionBudget - consumed)
-            return false;
-        consumed += region.instructionCount;
-        pc += region.instructionCount;
-    }
-    return consumed == instructionBudget;
-}
-
 [[nodiscard]] bool addChecked(uint64_t& destination, uint64_t value) noexcept {
     if (value > std::numeric_limits<uint64_t>::max() - destination)
         return false;
     destination += value;
+    return true;
+}
+
+[[nodiscard]] bool multiplyChecked(uint64_t a, uint64_t b, uint64_t& output) noexcept {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a)
+        return false;
+    output = a * b;
     return true;
 }
 
@@ -88,11 +60,17 @@ struct XECCanonicalMacroLanePool::Impl {
         const XECCompiledProgram* program = nullptr;
         const XECCanonicalKernelPlan* canonical = nullptr;
         const XECCanonicalAOTPlan* plan = nullptr;
-        std::byte* memory = nullptr;
-        size_t memorySize = 0;
+        const XECCanonicalAOTBatchPath* path = nullptr;
         XECVectorBatchState* states = nullptr;
         size_t stateCount = 0;
         uint64_t instructionBudget = 0;
+        uint64_t expectedContexts = 0;
+        uint64_t expectedDynamicInstructions = 0;
+        uint32_t contextCountPerBatch = 0;
+    };
+
+    struct alignas(64) EpochSlot {
+        std::atomic<uint64_t> generation{0};
     };
 
     struct alignas(64) Completion {
@@ -101,6 +79,16 @@ struct XECCanonicalMacroLanePool::Impl {
 
     struct alignas(64) ResultSlot {
         XECCanonicalMacroLaneResult value{};
+    };
+
+    struct AdmissionPathCacheEntry {
+        const XECCompiledProgram* program = nullptr;
+        const XECCanonicalKernelPlan* canonical = nullptr;
+        const XECCanonicalAOTPlan* plan = nullptr;
+        uint64_t startPC = 0;
+        uint64_t instructionBudget = 0;
+        XECCanonicalAOTBatchPath path{};
+        bool occupied = false;
     };
 
     explicit Impl(XECCanonicalMacroLanePoolOptions value)
@@ -116,44 +104,40 @@ struct XECCanonicalMacroLanePool::Impl {
                     std::thread([this, logicalLane] { workerLoop(logicalLane); });
             }
 
-            // First-dispatch barrier. Every persistent worker installs epoch 0
-            // before construction completes; execute() can therefore never
-            // publish an epoch that a late worker mistakes for its baseline.
             uint32_t ready = readyWorkers.load(std::memory_order_acquire);
             while (ready != kXECCanonicalMacroLanePersistentWorkerCount) {
                 readyWorkers.wait(ready, std::memory_order_relaxed);
                 ready = readyWorkers.load(std::memory_order_acquire);
             }
         } catch (...) {
-            stopping.store(true, std::memory_order_release);
-            generation.fetch_add(1, std::memory_order_release);
-            generation.notify_all();
-            for (auto& worker : workers) {
-                if (worker.joinable())
-                    worker.join();
-            }
+            stopWorkers();
             throw;
         }
     }
 
-    ~Impl() {
+    ~Impl() { stopWorkers(); }
+
+    void stopWorkers() noexcept {
         stopping.store(true, std::memory_order_release);
-        generation.fetch_add(1, std::memory_order_release);
-        generation.notify_all();
+        for (auto& epoch : workerEpochs) {
+            epoch.generation.fetch_add(1, std::memory_order_release);
+            epoch.generation.notify_all();
+        }
         for (auto& worker : workers) {
             if (worker.joinable())
                 worker.join();
         }
     }
 
-    void idleWait(uint64_t observed) noexcept {
+    void idleWait(uint32_t workerIndex, uint64_t observed) noexcept {
+        auto& epoch = workerEpochs[workerIndex].generation;
         if (options.waitMode == XECCanonicalMacroLaneWaitMode::Spin) {
             while (!stopping.load(std::memory_order_acquire) &&
-                   generation.load(std::memory_order_acquire) == observed) {
+                   epoch.load(std::memory_order_acquire) == observed) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
             }
         } else {
-            generation.wait(observed, std::memory_order_relaxed);
+            epoch.wait(observed, std::memory_order_relaxed);
         }
     }
 
@@ -182,72 +166,102 @@ struct XECCanonicalMacroLanePool::Impl {
     }
 #endif
 
+    [[nodiscard]] const XECCanonicalAOTBatchPath* resolvePreparedPath(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        uint64_t startPC,
+        uint64_t instructionBudget,
+        std::array<bool, kAdmissionPathCacheEntries>& pinned) {
+        for (size_t index = 0; index < admissionPathCache.size(); ++index) {
+            auto& entry = admissionPathCache[index];
+            if (entry.occupied && entry.program == &program &&
+                entry.canonical == &canonical && entry.plan == &plan &&
+                entry.startPC == startPC &&
+                entry.instructionBudget == instructionBudget) {
+                pinned[index] = true;
+                return &entry.path;
+            }
+        }
+
+        size_t selected = admissionPathCache.size();
+        for (size_t probe = 0; probe < admissionPathCache.size(); ++probe) {
+            const size_t index = (nextAdmissionPath + probe) % admissionPathCache.size();
+            if (!pinned[index]) {
+                selected = index;
+                break;
+            }
+        }
+        if (selected == admissionPathCache.size())
+            return nullptr;
+
+        auto& entry = admissionPathCache[selected];
+        entry.occupied = false;
+        entry.path = {};
+        std::string diagnostic;
+        if (!buildXECCanonicalAOTBatchPath(
+                program, canonical, plan, startPC, instructionBudget,
+                entry.path, diagnostic))
+            return nullptr;
+
+        entry.program = &program;
+        entry.canonical = &canonical;
+        entry.plan = &plan;
+        entry.startPC = startPC;
+        entry.instructionBudget = instructionBudget;
+        entry.occupied = true;
+        pinned[selected] = true;
+        nextAdmissionPath = (selected + 1U) % admissionPathCache.size();
+        return &entry.path;
+    }
+
     [[nodiscard]] static XECCanonicalMacroLaneResult runPayload(
         const Payload& payload,
         XECCanonicalAOTCPUExecutor& executor) noexcept {
         XECCanonicalMacroLaneResult local{};
-        local.succeeded = true;
-        if (payload.stateCount == 0)
-            return local;
-        if (!payload.program || !payload.canonical || !payload.plan || !payload.states) {
-            local.succeeded = false;
+        if (payload.stateCount == 0) {
+            local.succeeded = true;
             return local;
         }
+        if (!payload.program || !payload.canonical || !payload.plan || !payload.path ||
+            !payload.states || payload.contextCountPerBatch == 0)
+            return local;
 
-        std::span<std::byte> memory(payload.memory, payload.memorySize);
         for (size_t index = 0; index < payload.stateCount; ++index) {
             XECVectorBatchState& state = payload.states[index];
-            const auto result = executor.executePackedBatch(
+            const auto result = executor.executePreparedPackedBatch(
                 *payload.program, *payload.canonical, *payload.plan,
-                memory, state, payload.instructionBudget);
-            if (result.kernelCoveredInstructionsPerContext !=
-                    payload.instructionBudget ||
-                result.contextCount != state.contextCount) {
-                local.succeeded = false;
-                break;
-            }
-            for (uint32_t context = 0; context < state.contextCount; ++context) {
-                if (result.status[context] != XECStatus::BudgetExhausted) {
-                    local.succeeded = false;
-                    break;
-                }
-            }
-            if (!local.succeeded)
-                break;
-
-            const uint64_t dynamic =
-                result.kernelCoveredInstructionsPerContext * state.contextCount;
-            if (!addChecked(local.dynamicInstructions, dynamic) ||
-                !addChecked(local.contexts, state.contextCount)) {
-                local.succeeded = false;
-                break;
-            }
-            ++local.completedBatches;
-            if (result.usedVectorBackend()) {
-                local.usedVectorBackend = true;
-                ++local.vectorBatches;
-            }
+                *payload.path, state);
+            if (!result.completed || !result.usedVectorBackend() ||
+                result.kernelCoveredInstructionsPerContext != payload.instructionBudget ||
+                result.contextCount != payload.contextCountPerBatch)
+                return local;
         }
+
+        local.completedBatches = static_cast<uint64_t>(payload.stateCount);
+        local.dynamicInstructions = payload.expectedDynamicInstructions;
+        local.contexts = payload.expectedContexts;
+        local.vectorBatches = static_cast<uint32_t>(payload.stateCount);
+        local.usedVectorBackend = true;
+        local.succeeded = true;
         return local;
     }
 
     void workerLoop(uint32_t logicalLane) noexcept {
 #if defined(__APPLE__)
-        // std::thread does not express XEC's synchronous scheduling intent. Match
-        // the creator/caller domain explicitly so delegating a macro-lane does
-        // not silently demote it to a lower QoS class on Apple platforms.
         applyCreatorQoS();
 #endif
-
+        const uint32_t workerIndex = logicalLane - 1U;
         uint64_t observed = 0;
         readyWorkers.fetch_add(1, std::memory_order_release);
         readyWorkers.notify_all();
 
         XECCanonicalAOTCPUExecutor executor;
         for (;;) {
-            const uint64_t current = generation.load(std::memory_order_acquire);
+            const uint64_t current =
+                workerEpochs[workerIndex].generation.load(std::memory_order_acquire);
             if (current == observed) {
-                idleWait(observed);
+                idleWait(workerIndex, observed);
                 continue;
             }
             observed = current;
@@ -264,10 +278,12 @@ struct XECCanonicalMacroLanePool::Impl {
 
     XECCanonicalMacroLanePoolOptions options{};
     std::array<std::thread, kXECCanonicalMacroLanePersistentWorkerCount> workers{};
+    std::array<EpochSlot, kXECCanonicalMacroLanePersistentWorkerCount> workerEpochs{};
     std::array<Payload, kXECCanonicalMacroLaneCount> payloads{};
     std::array<ResultSlot, kXECCanonicalMacroLaneCount> laneResults{};
     std::array<Completion, kXECCanonicalMacroLaneCount> completions{};
-    std::atomic<uint64_t> generation{0};
+    std::array<AdmissionPathCacheEntry, kAdmissionPathCacheEntries> admissionPathCache{};
+    size_t nextAdmissionPath = 0;
     std::atomic<uint32_t> readyWorkers{0};
     std::atomic<bool> stopping{false};
     std::atomic_flag dispatching = ATOMIC_FLAG_INIT;
@@ -293,6 +309,7 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
     std::span<std::byte> memory,
     std::span<const XECCanonicalMacroLaneSubmission> submissions,
     uint64_t instructionBudget) {
+    (void)memory;  // Prepared macro paths are canonical-only and never touch memory.
     XECCanonicalMacroLaneDispatchResult output;
     if (submissions.empty() || submissions.size() > kXECCanonicalMacroLaneCount ||
         instructionBudget == 0 || !plansMatch(program, canonical, plan)) {
@@ -308,79 +325,120 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
         ~DispatchGuard() { flag.clear(std::memory_order_release); }
     } guard{impl_->dispatching};
 
-    for (size_t lane = 0; lane < submissions.size(); ++lane) {
-        const auto& submission = submissions[lane];
-        if (!submission.states || submission.stateCount == 0) {
+    std::array<bool, kAdmissionPathCacheEntries> pinnedPaths{};
+    for (uint32_t logicalLane = 0; logicalLane < kXECCanonicalMacroLaneCount;
+         ++logicalLane) {
+        impl_->laneResults[logicalLane].value = {};
+        impl_->payloads[logicalLane] = {};
+    }
+
+    for (size_t logicalLane = 0; logicalLane < submissions.size(); ++logicalLane) {
+        const auto& submission = submissions[logicalLane];
+        if (!submission.states || submission.stateCount == 0 ||
+            submission.stateCount > std::numeric_limits<uint32_t>::max()) {
             output.status = XECCanonicalMacroLaneDispatchStatus::InvalidArguments;
             return output;
         }
+
+        const XECVectorBatchState& first = submission.states[0];
+        if (!first.validContextCount() ||
+            first.status[0] != static_cast<uint32_t>(XECStatus::Running)) {
+            output.status = XECCanonicalMacroLaneDispatchStatus::NonCanonicalWork;
+            return output;
+        }
+        const uint32_t contextCount = first.contextCount;
+        const uint64_t startPC = first.programCounter[0];
+
+        // A macro-lane is a homogeneous canonical queue. Per-lane lockstep is
+        // checked by the exact executor immediately before execution; here we
+        // only prove that every batch belongs to the same prepared path/width.
         for (size_t index = 0; index < submission.stateCount; ++index) {
-            if (!canonicalOnlyForBudget(
-                    program, canonical, plan, submission.states[index],
-                    instructionBudget)) {
+            const XECVectorBatchState& state = submission.states[index];
+            if (!state.validContextCount() || state.contextCount != contextCount ||
+                state.programCounter[0] != startPC ||
+                state.status[0] != static_cast<uint32_t>(XECStatus::Running)) {
                 output.status = XECCanonicalMacroLaneDispatchStatus::NonCanonicalWork;
                 return output;
             }
         }
-    }
 
-    for (uint32_t lane = 0; lane < kXECCanonicalMacroLaneCount; ++lane) {
-        impl_->laneResults[lane].value = {};
-        if (lane < submissions.size()) {
-            const auto& submission = submissions[lane];
-            impl_->payloads[lane] = {
-                .program = &program,
-                .canonical = &canonical,
-                .plan = &plan,
-                .memory = memory.data(),
-                .memorySize = memory.size(),
-                .states = submission.states,
-                .stateCount = submission.stateCount,
-                .instructionBudget = instructionBudget,
-            };
-        } else {
-            impl_->payloads[lane] = {};
+        const XECCanonicalAOTBatchPath* path = impl_->resolvePreparedPath(
+            program, canonical, plan, startPC, instructionBudget, pinnedPaths);
+        if (!path) {
+            output.status = XECCanonicalMacroLaneDispatchStatus::NonCanonicalWork;
+            return output;
         }
+
+        uint64_t expectedContexts = 0;
+        uint64_t expectedDynamicInstructions = 0;
+        if (!multiplyChecked(
+                static_cast<uint64_t>(submission.stateCount), contextCount,
+                expectedContexts) ||
+            !multiplyChecked(
+                expectedContexts, instructionBudget,
+                expectedDynamicInstructions)) {
+            output.status = XECCanonicalMacroLaneDispatchStatus::InvalidArguments;
+            return output;
+        }
+
+        impl_->payloads[logicalLane] = {
+            .program = &program,
+            .canonical = &canonical,
+            .plan = &plan,
+            .path = path,
+            .states = submission.states,
+            .stateCount = submission.stateCount,
+            .instructionBudget = instructionBudget,
+            .expectedContexts = expectedContexts,
+            .expectedDynamicInstructions = expectedDynamicInstructions,
+            .contextCountPerBatch = contextCount,
+        };
     }
 
     XECCanonicalAOTCPUExecutor inlineExecutor;
     if (submissions.size() == 1) {
-        // Preserve the validated direct-x8 scheduling domain for the first
-        // macro-lane. With no peer work there is no reason to publish an epoch
-        // or hand the only batch to another thread.
         impl_->laneResults[0].value =
             Impl::runPayload(impl_->payloads[0], inlineExecutor);
     } else {
-        uint64_t target = impl_->generation.load(std::memory_order_relaxed) + 1U;
-        if (target == 0)
-            target = 1;
-        impl_->generation.store(target, std::memory_order_release);
-        impl_->generation.notify_all();
+        std::array<uint64_t, kXECCanonicalMacroLanePersistentWorkerCount> targets{};
 
-        // Lane zero executes concurrently on the caller while lanes one through
-        // three are already observing the published epoch on persistent workers.
+        // Publish only active peer lanes. x2 wakes one worker, x3 two, x4 three;
+        // inactive peers remain in their wait loop and are not part of the
+        // completion barrier for this dispatch.
+        for (uint32_t logicalLane = 1;
+             logicalLane < submissions.size(); ++logicalLane) {
+            const uint32_t workerIndex = logicalLane - 1U;
+            uint64_t target = impl_->workerEpochs[workerIndex].generation.load(
+                std::memory_order_relaxed) + 1U;
+            if (target == 0)
+                target = 1;
+            targets[workerIndex] = target;
+            impl_->workerEpochs[workerIndex].generation.store(
+                target, std::memory_order_release);
+            impl_->workerEpochs[workerIndex].generation.notify_one();
+        }
+
         impl_->laneResults[0].value =
             Impl::runPayload(impl_->payloads[0], inlineExecutor);
 
-        // The epoch wakes all three persistent workers. Waiting for all of them
-        // keeps payload/result storage quiescent before a subsequent dispatch,
-        // including x2/x3 cases with inactive worker payloads.
         for (uint32_t logicalLane = 1;
-             logicalLane < kXECCanonicalMacroLaneCount; ++logicalLane) {
-            impl_->completionWait(logicalLane, target);
+             logicalLane < submissions.size(); ++logicalLane) {
+            impl_->completionWait(logicalLane, targets[logicalLane - 1U]);
         }
     }
 
     output.activeMacroLanes = static_cast<uint32_t>(submissions.size());
     output.status = XECCanonicalMacroLaneDispatchStatus::Success;
-    for (uint32_t lane = 0; lane < submissions.size(); ++lane) {
-        output.lanes[lane] = impl_->laneResults[lane].value;
-        if (!output.lanes[lane].succeeded) {
+    for (uint32_t logicalLane = 0; logicalLane < submissions.size(); ++logicalLane) {
+        output.lanes[logicalLane] = impl_->laneResults[logicalLane].value;
+        if (!output.lanes[logicalLane].succeeded) {
             output.status = XECCanonicalMacroLaneDispatchStatus::WorkerFailure;
             return output;
         }
-        if (!addChecked(output.dynamicInstructions, output.lanes[lane].dynamicInstructions) ||
-            !addChecked(output.contexts, output.lanes[lane].contexts)) {
+        if (!addChecked(
+                output.dynamicInstructions,
+                output.lanes[logicalLane].dynamicInstructions) ||
+            !addChecked(output.contexts, output.lanes[logicalLane].contexts)) {
             output.status = XECCanonicalMacroLaneDispatchStatus::WorkerFailure;
             return output;
         }
