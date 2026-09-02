@@ -5,10 +5,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Module: hierarchical CPU throughput layer above canonical x2/x4/x6/x8
- * batches. Up to four persistent workers execute independent canonical batches
- * concurrently. The layer never generates host code and only admits work that
- * is proven canonical-only for the requested budget; memory/fallback work stays
- * outside this executor until hazard ownership is explicit.
+ * batches. Lane zero executes inline on the calling thread while three
+ * persistent workers execute the remaining independent macro-lanes. This keeps
+ * the direct x8 path in the hierarchy instead of paying a mandatory thread
+ * handoff for the first lane. The layer never generates host code and only
+ * admits work proven canonical-only for the requested budget; memory/fallback
+ * work stays outside this executor until hazard ownership is explicit.
  */
 #pragma once
 
@@ -23,6 +25,8 @@
 namespace mosaic::exec {
 
 inline constexpr uint32_t kXECCanonicalMacroLaneCount = 4;
+inline constexpr uint32_t kXECCanonicalMacroLanePersistentWorkerCount =
+    kXECCanonicalMacroLaneCount - 1U;
 
 enum class XECCanonicalMacroLaneWaitMode : uint8_t {
     Park = 0,
@@ -71,10 +75,13 @@ struct XECCanonicalMacroLaneDispatchResult {
     }
 };
 
-/// Persistent four-worker executor. execute() is intentionally serialized per
-/// pool instance; callers that need independent scheduling domains should own
-/// independent pools. Spin mode is intended for saturated throughput windows;
-/// Park mode avoids burning CPU while idle.
+/// Hierarchical four-lane executor. Lane zero runs inline on execute()'s caller
+/// and lanes one through three use persistent workers. execute() is serialized
+/// per pool instance; callers that need independent scheduling domains should
+/// own independent pools. On Apple platforms the persistent workers explicitly
+/// adopt the creator thread's QoS class so delegation does not silently demote
+/// synchronous execution. Spin mode is intended for saturated throughput
+/// windows; Park mode avoids burning CPU while idle.
 class XECCanonicalMacroLanePool {
 public:
     explicit XECCanonicalMacroLanePool(
@@ -94,9 +101,14 @@ public:
         std::span<const XECCanonicalMacroLaneSubmission> submissions,
         uint64_t instructionBudget);
 
+    /// Logical macro-lane capacity, including the caller-inline first lane.
     [[nodiscard]] uint32_t workerCount() const noexcept {
         return kXECCanonicalMacroLaneCount;
     }
+    [[nodiscard]] uint32_t persistentWorkerCount() const noexcept {
+        return kXECCanonicalMacroLanePersistentWorkerCount;
+    }
+    [[nodiscard]] bool firstLaneRunsInline() const noexcept { return true; }
     [[nodiscard]] XECCanonicalMacroLaneWaitMode waitMode() const noexcept;
 
 private:
