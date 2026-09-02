@@ -50,6 +50,9 @@ enum class XIROpcode : uint32_t {
     // amounts >=32 produce all sign bits. The result is zero-extended to XIR's
     // 64-bit register representation.
     ShiftRightArithmetic32,
+    // Temporary source compatibility alias while the branch is in flight. This
+    // does not consume a new opcode value and can be removed before merge.
+    ShiftRightArithmetic = ShiftRightArithmetic32,
     // Rotate the low 32 bits right by (rhs & 31), zero-extending the result.
     RotateRight32,
     SetEqual,
