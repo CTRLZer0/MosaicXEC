@@ -318,10 +318,23 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
     std::span<std::byte> memory,
     std::span<const XECCanonicalMacroLaneSubmission> submissions,
     uint64_t instructionBudget) {
+    return execute(program, canonical, plan, memory, submissions,
+                   instructionBudget, impl_->options.x8Mode);
+}
+
+XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    std::span<std::byte> memory,
+    std::span<const XECCanonicalMacroLaneSubmission> submissions,
+    uint64_t instructionBudget,
+    XECCanonicalAOTX8Mode x8Mode) {
     (void)memory;  // Prepared macro paths are canonical-only and never touch memory.
     XECCanonicalMacroLaneDispatchResult output;
     if (submissions.empty() || submissions.size() > kXECCanonicalMacroLaneCount ||
-        instructionBudget == 0 || !plansMatch(program, canonical, plan)) {
+        instructionBudget == 0 || !plansMatch(program, canonical, plan) ||
+        !xecValidCPUX8Topology(x8Mode)) {
         output.status = XECCanonicalMacroLaneDispatchStatus::InvalidArguments;
         return output;
     }
@@ -347,7 +360,7 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
         const XECVectorBatchState& first = submission.states[0];
         if (!first.validContextCount() ||
             first.status[0] != static_cast<uint32_t>(XECStatus::Running) ||
-            (impl_->options.x8Mode != XECCanonicalAOTX8Mode::Vector4 &&
+            (x8Mode != XECCanonicalAOTX8Mode::Vector4 &&
              first.contextCount != kXECVectorBatchMaxContexts)) {
             output.status = XECCanonicalMacroLaneDispatchStatus::NonCanonicalWork;
             return output;
@@ -395,7 +408,7 @@ XECCanonicalMacroLaneDispatchResult XECCanonicalMacroLanePool::execute(
             .expectedContexts = expectedContexts,
             .expectedDynamicInstructions = expectedDynamicInstructions,
             .contextCountPerBatch = contextCount,
-            .x8Mode = impl_->options.x8Mode,
+            .x8Mode = x8Mode,
         };
     }
 
