@@ -55,6 +55,15 @@ enum class XIROpcode : uint32_t {
     SetNotEqual,
     SetLessUnsigned,
     SetLessSigned,
+
+    // Width-aware scalar shifts. These consume the low 32 bits of lhs, produce
+    // a zero-extended 32-bit result, and deliberately do NOT mask the shift
+    // count. This makes runtime shift counts portable across 32-bit guest ISAs.
+    // Logical shifts return zero for rhs >= 32. Arithmetic right shift returns
+    // all sign bits for rhs >= 32.
+    ShiftLeft32,
+    ShiftRight32,
+    ShiftRightArithmetic32,
 };
 
 struct XIRInstruction {
