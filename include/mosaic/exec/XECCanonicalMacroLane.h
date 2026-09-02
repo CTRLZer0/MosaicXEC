@@ -35,6 +35,8 @@ enum class XECCanonicalMacroLaneWaitMode : uint8_t {
 
 struct XECCanonicalMacroLanePoolOptions {
     XECCanonicalMacroLaneWaitMode waitMode = XECCanonicalMacroLaneWaitMode::Park;
+    /// Default x8 topology used by execute() when the caller does not supply an
+    /// adaptive per-dispatch override.
     XECCanonicalAOTX8Mode x8Mode = XECCanonicalAOTX8Mode::Vector4;
 };
 
@@ -82,8 +84,9 @@ struct XECCanonicalMacroLaneDispatchResult {
 /// own independent pools. On Apple platforms the persistent workers explicitly
 /// adopt the creator thread's QoS class so delegation does not silently demote
 /// synchronous execution. Spin mode is intended for saturated throughput
-/// windows; Park mode avoids burning CPU while idle. `x8Mode` selects one of the
-/// bounded static x8 host topologies and is immutable for the pool lifetime.
+/// windows; Park mode avoids burning CPU while idle. The pool stores a default
+/// x8 topology, while the overload accepting `x8Mode` lets the adaptive scheduler
+/// change topology per dispatch without rebuilding persistent worker threads.
 class XECCanonicalMacroLanePool {
 public:
     explicit XECCanonicalMacroLanePool(
@@ -95,6 +98,7 @@ public:
     XECCanonicalMacroLanePool(XECCanonicalMacroLanePool&&) = delete;
     XECCanonicalMacroLanePool& operator=(XECCanonicalMacroLanePool&&) = delete;
 
+    /// Executes with the pool's default x8 topology.
     [[nodiscard]] XECCanonicalMacroLaneDispatchResult execute(
         const XECCompiledProgram& program,
         const XECCanonicalKernelPlan& canonical,
@@ -102,6 +106,19 @@ public:
         std::span<std::byte> memory,
         std::span<const XECCanonicalMacroLaneSubmission> submissions,
         uint64_t instructionBudget);
+
+    /// Executes with an explicit per-dispatch x8 topology. Macro width remains
+    /// the submission count, so an adaptive decision can be applied directly as
+    /// `(decision.shape.topology, decision.shape.macroWidth)` without pool/thread
+    /// reconstruction.
+    [[nodiscard]] XECCanonicalMacroLaneDispatchResult execute(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        std::span<std::byte> memory,
+        std::span<const XECCanonicalMacroLaneSubmission> submissions,
+        uint64_t instructionBudget,
+        XECCanonicalAOTX8Mode x8Mode);
 
     /// Logical macro-lane capacity, including the caller-inline first lane.
     [[nodiscard]] uint32_t workerCount() const noexcept {
