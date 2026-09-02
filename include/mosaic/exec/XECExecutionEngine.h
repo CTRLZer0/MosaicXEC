@@ -61,8 +61,12 @@ struct XECPreparedProgramStats {
 struct XECPreparedExecutionTelemetry {
     XECPreparedExecutionTier tier = XECPreparedExecutionTier::Replicated;
     uint64_t canonicalInstructions = 0;
+    uint64_t dispatchlessInstructions = 0;
+    uint64_t replicatedInstructions = 0;
     uint64_t fallbackInstructions = 0;
     uint32_t canonicalEntries = 0;
+    uint32_t dispatchlessEntries = 0;
+    uint32_t replicatedEntries = 0;
     uint32_t fallbackSegments = 0;
 };
 
