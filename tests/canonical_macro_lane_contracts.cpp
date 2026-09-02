@@ -17,6 +17,10 @@
 using namespace mosaic::exec;
 
 namespace {
+using Contexts = std::array<std::array<XECMachineState, 8>, 4>;
+using Packed = std::array<XECVectorBatchState, 4>;
+using Submissions = std::array<XECCanonicalMacroLaneSubmission, 4>;
+
 XIRInstruction op(XIROpcode code, uint32_t d, uint32_t a, uint32_t b) {
     return {static_cast<uint32_t>(code), d, a, b, 0};
 }
@@ -35,6 +39,89 @@ std::vector<XIRInstruction> makeRecurrence() {
         program.push_back(op(XIROpcode::BitXor, 1, 1, 0));
     }
     return program;
+}
+
+void prepareContexts(const XECCompiledProgram& program,
+                     std::span<std::byte> memory,
+                     uint64_t epochSalt,
+                     Contexts& initial,
+                     Contexts& expected,
+                     Packed& packed) {
+    XECReplicatedCPUExecutor replicated;
+    for (uint32_t macro = 0; macro < 4; ++macro) {
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            XECMachineState state{};
+            const uint64_t seed =
+                1U + epochSalt * 131U + macro * 97U + lane * 17U;
+            state.registers[0] = 13U + seed * 0x10001U;
+            state.registers[1] = 31U + seed * 0x20003U;
+            initial[macro][lane] = state;
+            expected[macro][lane] = state;
+            assert(replicated.execute(
+                program, memory, expected[macro][lane], program.instructions.size()).status ==
+                XECStatus::BudgetExhausted);
+        }
+        assert(packXECVectorBatchState(initial[macro], packed[macro]));
+        assert(packed[macro].contextCount == 8);
+    }
+}
+
+Submissions submissionsFor(Packed& packed) {
+    Submissions submissions{};
+    for (uint32_t macro = 0; macro < 4; ++macro)
+        submissions[macro] = {.states = &packed[macro], .stateCount = 1};
+    return submissions;
+}
+
+void verifyDispatch(const XECCanonicalMacroLaneDispatchResult& result,
+                    const XECCompiledProgram& program,
+                    const Contexts& expected,
+                    const Packed& packed) {
+    assert(result.succeeded());
+    assert(result.activeMacroLanes == 4);
+    assert(result.contexts == 32);
+    assert(result.dynamicInstructions == 32U * program.instructions.size());
+
+    for (uint32_t macro = 0; macro < 4; ++macro) {
+        assert(result.lanes[macro].succeeded);
+        assert(result.lanes[macro].completedBatches == 1);
+        assert(result.lanes[macro].contexts == 8);
+        assert(result.lanes[macro].dynamicInstructions ==
+               8U * program.instructions.size());
+        assert(result.lanes[macro].usedVectorBackend);
+        assert(result.lanes[macro].vectorBatches == 1);
+
+        std::array<XECMachineState, 8> actual{};
+        assert(unpackXECVectorBatchState(packed[macro], actual));
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            assert(actual[lane].registers[0] == expected[macro][lane].registers[0]);
+            assert(actual[lane].registers[1] == expected[macro][lane].registers[1]);
+            assert(actual[lane].programCounter == expected[macro][lane].programCounter);
+            assert(actual[lane].steps == expected[macro][lane].steps);
+            assert(actual[lane].status == expected[macro][lane].status);
+        }
+    }
+}
+
+void runFreshPoolFirstDispatch(const XECCompiledProgram& program,
+                               const XECCanonicalKernelPlan& canonical,
+                               const XECCanonicalAOTPlan& aot,
+                               std::span<std::byte> memory,
+                               XECCanonicalMacroLaneWaitMode waitMode,
+                               uint64_t salt) {
+    Contexts initial{};
+    Contexts expected{};
+    Packed packed{};
+    prepareContexts(program, memory, salt, initial, expected, packed);
+    auto submissions = submissionsFor(packed);
+
+    // Execute immediately after construction. This is the regression for the
+    // lost-first-epoch race: construction must not return before every worker
+    // has installed its local epoch zero.
+    XECCanonicalMacroLanePool pool({.waitMode = waitMode});
+    const auto result = pool.execute(
+        program, canonical, aot, memory, submissions, program.instructions.size());
+    verifyDispatch(result, program, expected, packed);
 }
 }
 
@@ -61,61 +148,39 @@ int main() {
     assert(aot.enabledRegions == 1);
     assert(aot.coveredOperations == source.size());
 
-    std::array<std::array<XECMachineState, 8>, 4> initial{};
-    std::array<std::array<XECMachineState, 8>, 4> expected{};
-    std::array<XECVectorBatchState, 4> packed{};
-    XECReplicatedCPUExecutor replicated;
-    std::array<std::byte, 1> memory{};
+    std::array<std::byte, 1> memoryStorage{};
+    std::span<std::byte> memory(memoryStorage);
 
-    for (uint32_t macro = 0; macro < 4; ++macro) {
-        for (uint32_t lane = 0; lane < 8; ++lane) {
-            const uint64_t seed = 1U + macro * 97U + lane * 17U;
-            initial[macro][lane].registers[0] = 13U + seed * 0x10001U;
-            initial[macro][lane].registers[1] = 31U + seed * 0x20003U;
-            expected[macro][lane] = initial[macro][lane];
-            assert(replicated.execute(
-                *program, memory, expected[macro][lane], source.size()).status ==
-                XECStatus::BudgetExhausted);
-        }
-        assert(packXECVectorBatchState(initial[macro], packed[macro]));
-        assert(packed[macro].contextCount == 8);
+    // First-dispatch regression in both wait modes. Reconstructing the pool
+    // several times intentionally varies worker-start scheduling.
+    for (uint64_t iteration = 0; iteration < 4; ++iteration) {
+        runFreshPoolFirstDispatch(
+            *program, canonical, aot, memory,
+            XECCanonicalMacroLaneWaitMode::Park, 100U + iteration);
+        runFreshPoolFirstDispatch(
+            *program, canonical, aot, memory,
+            XECCanonicalMacroLaneWaitMode::Spin, 200U + iteration);
     }
 
-    std::array<XECCanonicalMacroLaneSubmission, 4> submissions{};
-    for (uint32_t macro = 0; macro < 4; ++macro)
-        submissions[macro] = {.states = &packed[macro], .stateCount = 1};
-
+    // Epoch progression regression: repeatedly republish new payload state on
+    // one persistent Park pool. execute() must leave all four workers quiescent
+    // before the next payload rewrite.
     XECCanonicalMacroLanePool pool;
-    const auto result = pool.execute(
-        *program, canonical, aot, memory, submissions, source.size());
-    assert(result.succeeded());
-    assert(result.activeMacroLanes == 4);
-    assert(result.contexts == 32);
-    assert(result.dynamicInstructions == 32U * source.size());
-
-    for (uint32_t macro = 0; macro < 4; ++macro) {
-        assert(result.lanes[macro].succeeded);
-        assert(result.lanes[macro].completedBatches == 1);
-        assert(result.lanes[macro].contexts == 8);
-        assert(result.lanes[macro].dynamicInstructions == 8U * source.size());
-        assert(result.lanes[macro].usedVectorBackend);
-        assert(result.lanes[macro].vectorBatches == 1);
-
-        std::array<XECMachineState, 8> actual{};
-        assert(unpackXECVectorBatchState(packed[macro], actual));
-        for (uint32_t lane = 0; lane < 8; ++lane) {
-            assert(actual[lane].registers[0] == expected[macro][lane].registers[0]);
-            assert(actual[lane].registers[1] == expected[macro][lane].registers[1]);
-            assert(actual[lane].programCounter == expected[macro][lane].programCounter);
-            assert(actual[lane].steps == expected[macro][lane].steps);
-            assert(actual[lane].status == expected[macro][lane].status);
-        }
+    Contexts initial{};
+    Contexts expected{};
+    Packed packed{};
+    for (uint64_t epoch = 0; epoch < 32; ++epoch) {
+        prepareContexts(*program, memory, 1000U + epoch, initial, expected, packed);
+        auto submissions = submissionsFor(packed);
+        const auto result = pool.execute(
+            *program, canonical, aot, memory, submissions, source.size());
+        verifyDispatch(result, *program, expected, packed);
     }
 
     // A partial budget cannot be admitted into the parallel canonical-only
     // domain because it would require instruction-granularity fallback.
-    for (uint32_t macro = 0; macro < 4; ++macro)
-        assert(packXECVectorBatchState(initial[macro], packed[macro]));
+    prepareContexts(*program, memory, 9999U, initial, expected, packed);
+    auto submissions = submissionsFor(packed);
     const auto rejected = pool.execute(
         *program, canonical, aot, memory, submissions, 17);
     assert(rejected.status == XECCanonicalMacroLaneDispatchStatus::NonCanonicalWork);
