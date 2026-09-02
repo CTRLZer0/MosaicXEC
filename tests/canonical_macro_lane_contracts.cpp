@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,28 @@ Submissions submissionsFor(Packed& packed) {
     return submissions;
 }
 
+void verifyLane(const XECCanonicalMacroLaneResult& laneResult,
+                const XECCompiledProgram& program,
+                const std::array<XECMachineState, 8>& expected,
+                const XECVectorBatchState& packed) {
+    assert(laneResult.succeeded);
+    assert(laneResult.completedBatches == 1);
+    assert(laneResult.contexts == 8);
+    assert(laneResult.dynamicInstructions == 8U * program.instructions.size());
+    assert(laneResult.usedVectorBackend);
+    assert(laneResult.vectorBatches == 1);
+
+    std::array<XECMachineState, 8> actual{};
+    assert(unpackXECVectorBatchState(packed, actual));
+    for (uint32_t lane = 0; lane < 8; ++lane) {
+        assert(actual[lane].registers[0] == expected[lane].registers[0]);
+        assert(actual[lane].registers[1] == expected[lane].registers[1]);
+        assert(actual[lane].programCounter == expected[lane].programCounter);
+        assert(actual[lane].steps == expected[lane].steps);
+        assert(actual[lane].status == expected[lane].status);
+    }
+}
+
 void verifyDispatch(const XECCanonicalMacroLaneDispatchResult& result,
                     const XECCompiledProgram& program,
                     const Contexts& expected,
@@ -82,25 +105,8 @@ void verifyDispatch(const XECCanonicalMacroLaneDispatchResult& result,
     assert(result.contexts == 32);
     assert(result.dynamicInstructions == 32U * program.instructions.size());
 
-    for (uint32_t macro = 0; macro < 4; ++macro) {
-        assert(result.lanes[macro].succeeded);
-        assert(result.lanes[macro].completedBatches == 1);
-        assert(result.lanes[macro].contexts == 8);
-        assert(result.lanes[macro].dynamicInstructions ==
-               8U * program.instructions.size());
-        assert(result.lanes[macro].usedVectorBackend);
-        assert(result.lanes[macro].vectorBatches == 1);
-
-        std::array<XECMachineState, 8> actual{};
-        assert(unpackXECVectorBatchState(packed[macro], actual));
-        for (uint32_t lane = 0; lane < 8; ++lane) {
-            assert(actual[lane].registers[0] == expected[macro][lane].registers[0]);
-            assert(actual[lane].registers[1] == expected[macro][lane].registers[1]);
-            assert(actual[lane].programCounter == expected[macro][lane].programCounter);
-            assert(actual[lane].steps == expected[macro][lane].steps);
-            assert(actual[lane].status == expected[macro][lane].status);
-        }
-    }
+    for (uint32_t macro = 0; macro < 4; ++macro)
+        verifyLane(result.lanes[macro], program, expected[macro], packed[macro]);
 }
 
 void runFreshPoolFirstDispatch(const XECCompiledProgram& program,
@@ -115,10 +121,29 @@ void runFreshPoolFirstDispatch(const XECCompiledProgram& program,
     prepareContexts(program, memory, salt, initial, expected, packed);
     auto submissions = submissionsFor(packed);
 
-    // Execute immediately after construction. This is the regression for the
-    // lost-first-epoch race: construction must not return before every worker
-    // has installed its local epoch zero.
     XECCanonicalMacroLanePool pool({.waitMode = waitMode});
+    assert(pool.workerCount() == 4);
+    assert(pool.persistentWorkerCount() == 3);
+    assert(pool.firstLaneRunsInline());
+
+    // First verify the no-handoff x1 path. This must execute lane zero directly
+    // on the caller without needing a worker epoch while preserving the same
+    // canonical semantics and accounting.
+    const auto inlineOnly = pool.execute(
+        program, canonical, aot, memory,
+        std::span<const XECCanonicalMacroLaneSubmission>(submissions.data(), 1),
+        program.instructions.size());
+    assert(inlineOnly.succeeded());
+    assert(inlineOnly.activeMacroLanes == 1);
+    assert(inlineOnly.contexts == 8);
+    assert(inlineOnly.dynamicInstructions == 8U * program.instructions.size());
+    verifyLane(inlineOnly.lanes[0], program, expected[0], packed[0]);
+
+    // Recreate inputs because the inline execution consumed lane zero. Execute
+    // immediately after construction/inline use to retain the lost-first-epoch
+    // regression for the three persistent peer workers.
+    prepareContexts(program, memory, salt + 1U, initial, expected, packed);
+    submissions = submissionsFor(packed);
     const auto result = pool.execute(
         program, canonical, aot, memory, submissions, program.instructions.size());
     verifyDispatch(result, program, expected, packed);
@@ -152,20 +177,21 @@ int main() {
     std::span<std::byte> memory(memoryStorage);
 
     // First-dispatch regression in both wait modes. Reconstructing the pool
-    // several times intentionally varies worker-start scheduling.
+    // several times intentionally varies persistent-worker start scheduling.
     for (uint64_t iteration = 0; iteration < 4; ++iteration) {
         runFreshPoolFirstDispatch(
             *program, canonical, aot, memory,
-            XECCanonicalMacroLaneWaitMode::Park, 100U + iteration);
+            XECCanonicalMacroLaneWaitMode::Park, 100U + iteration * 2U);
         runFreshPoolFirstDispatch(
             *program, canonical, aot, memory,
-            XECCanonicalMacroLaneWaitMode::Spin, 200U + iteration);
+            XECCanonicalMacroLaneWaitMode::Spin, 200U + iteration * 2U);
     }
 
-    // Epoch progression regression: repeatedly republish new payload state on
-    // one persistent Park pool. execute() must leave all four workers quiescent
-    // before the next payload rewrite.
+    // Epoch progression regression: repeatedly republish new peer payload state
+    // on one persistent Park pool. execute() must leave all three worker threads
+    // quiescent before the next payload rewrite while lane zero runs inline.
     XECCanonicalMacroLanePool pool;
+    assert(pool.persistentWorkerCount() == 3);
     Contexts initial{};
     Contexts expected{};
     Packed packed{};
