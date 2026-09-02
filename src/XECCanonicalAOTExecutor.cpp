@@ -189,6 +189,32 @@ bool buildXECCanonicalAOTPlan(const XECCompiledProgram& program,
     return true;
 }
 
+bool XECCanonicalAOTCPUExecutor::executeRegion(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    uint32_t regionIndex,
+    XECMachineState& state) const noexcept {
+    if (!plansMatch(program, canonical, plan) ||
+        regionIndex >= program.regions.size() ||
+        regionIndex >= canonical.regions.size() ||
+        regionIndex >= plan.regions.size() ||
+        state.status != static_cast<uint32_t>(XECStatus::Running))
+        return false;
+
+    const auto& region = program.regions[regionIndex];
+    const auto& canonicalRegion = canonical.regions[regionIndex];
+    const auto& planned = plan.regions[regionIndex];
+    if (!planned.enabled ||
+        planned.kind != XECCanonicalAOTKernelKind::Recurrence8 ||
+        region.startPC != state.programCounter ||
+        region.instructionCount == 0)
+        return false;
+
+    executeScalarKernel(canonicalRegion, planned, region, state);
+    return true;
+}
+
 XECExecutionResult XECCanonicalAOTCPUExecutor::execute(
     const XECCompiledProgram& program,
     const XECCanonicalKernelPlan& canonical,
@@ -212,13 +238,10 @@ XECExecutionResult XECCanonicalAOTCPUExecutor::execute(
         if (token == 0 || token > program.regions.size())
             return fallback.execute(program, memory, state, instructionBudget - consumed);
         const auto& region = program.regions[token - 1];
-        const auto& canonicalRegion = canonical.regions[token - 1];
-        const auto& planned = plan.regions[token - 1];
         const uint64_t remaining = instructionBudget - consumed;
-        if (!planned.enabled || planned.kind != XECCanonicalAOTKernelKind::Recurrence8 ||
-            region.startPC != pc || remaining < region.instructionCount)
+        if (remaining < region.instructionCount ||
+            !executeRegion(program, canonical, plan, token - 1, state))
             return fallback.execute(program, memory, state, remaining);
-        executeScalarKernel(canonicalRegion, planned, region, state);
         consumed += region.instructionCount;
     }
 
