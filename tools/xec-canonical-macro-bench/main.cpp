@@ -334,6 +334,10 @@ int main(int argc, char** argv) {
     for (uint32_t macro = 0; macro < 4; ++macro)
         preflightSubmissions[macro] = {preflightStates[macro].data(), 1};
     XECCanonicalMacroLanePool preflightPool;
+    if (!preflightPool.firstLaneRunsInline() ||
+        preflightPool.persistentWorkerCount() != 3) {
+        std::cerr << "macro-lane hierarchy validation failed\n"; return 4;
+    }
     const auto preflight = preflightPool.execute(
         *program, canonical, aot, memory, preflightSubmissions, kSourceXIR);
     if (!preflight.succeeded() || preflight.dynamicInstructions != 32U * kSourceXIR ||
@@ -347,17 +351,22 @@ int main(int argc, char** argv) {
         *program, canonical, aot, memory, 1, kSustainedWaves, warmups, samples);
     const auto macro2 = runMacroTier(
         *program, canonical, aot, memory, 2, kSustainedWaves, warmups, samples);
+    const auto macro3 = runMacroTier(
+        *program, canonical, aot, memory, 3, kSustainedWaves, warmups, samples);
     const auto macro4 = runMacroTier(
         *program, canonical, aot, memory, 4, kSustainedWaves, warmups, samples);
     const auto macro4Single = runMacroTier(
         *program, canonical, aot, memory, 4, 1, warmups, samples);
 
-    const bool valid = direct.valid && macro1.valid && macro2.valid &&
+    const bool valid = direct.valid && macro1.valid && macro2.valid && macro3.valid &&
         macro4.valid && macro4Single.valid;
     const double x2Speedup = throughputM(macro1) == 0.0 ? 0.0 :
         throughputM(macro2) / throughputM(macro1);
+    const double x3Speedup = throughputM(macro1) == 0.0 ? 0.0 :
+        throughputM(macro3) / throughputM(macro1);
     const double x4Speedup = throughputM(macro1) == 0.0 ? 0.0 :
         throughputM(macro4) / throughputM(macro1);
+    const double x3Efficiency = x3Speedup / 3.0;
     const double x4Efficiency = x4Speedup / 4.0;
     const double macroLayerFraction = throughputM(direct) == 0.0 ? 0.0 :
         throughputM(macro1) / throughputM(direct);
@@ -366,10 +375,12 @@ int main(int argc, char** argv) {
               << " sourceXIR/context=" << kSourceXIR
               << " contexts/macroLane=" << kContextsPerMacroLane
               << " maxMacroLanes=" << kXECCanonicalMacroLaneCount
+              << " persistentWorkers=" << kXECCanonicalMacroLanePersistentWorkerCount
               << " sustainedWaves=" << kSustainedWaves
               << " warmups=" << warmups << " samples=" << samples << '\n';
     std::cout << "validation semanticCrossCheck=true checksumValidation=true"
               << " runtimeCodegen=false backend=NEON128 workerWait=spin"
+              << " callerInlineLane0=true workerQoS=creator"
               << " setupTimed=false prevalidationTimed=true valid="
               << (valid ? "true" : "false") << '\n';
     std::cout << std::left << std::setw(30) << "tier" << std::right
@@ -381,11 +392,14 @@ int main(int argc, char** argv) {
     print("direct canonical x8", 1, kSustainedWaves, direct);
     print("macro x1 (8 ctx)", 1, kSustainedWaves, macro1);
     print("macro x2 (16 ctx)", 2, kSustainedWaves, macro2);
+    print("macro x3 (24 ctx)", 3, kSustainedWaves, macro3);
     print("macro x4 (32 ctx)", 4, kSustainedWaves, macro4);
     print("macro x4 single-wave", 4, 1, macro4Single);
 
     std::cout << "macroX2SpeedupVsX1=" << x2Speedup
+              << " macroX3SpeedupVsX1=" << x3Speedup
               << " macroX4SpeedupVsX1=" << x4Speedup
+              << " macroX3ParallelEfficiency=" << x3Efficiency
               << " macroX4ParallelEfficiency=" << x4Efficiency
               << " macroLayerThroughputFractionOfDirectX8=" << macroLayerFraction
               << " theoreticalLinearCeilingMXIRs=" << 17874.3 * 4.0
@@ -395,13 +409,18 @@ int main(int argc, char** argv) {
               << ",\"sourceXIRPerContext\":" << kSourceXIR
               << ",\"contextsPerMacroLane\":" << kContextsPerMacroLane
               << ",\"maxMacroLanes\":4"
+              << ",\"persistentWorkers\":3"
+              << ",\"callerInlineLane0\":true"
+              << ",\"workerQoS\":\"creator\""
               << ",\"sustainedWaves\":" << kSustainedWaves
               << ",\"workerWait\":\"spin\""
               << ",\"setupTimed\":false,\"prevalidationTimed\":true"
               << ",\"runtimeCodegen\":false"
               << ",\"semanticCrossCheck\":true,\"checksumValidation\":true"
               << ",\"macroX2SpeedupVsX1\":" << x2Speedup
+              << ",\"macroX3SpeedupVsX1\":" << x3Speedup
               << ",\"macroX4SpeedupVsX1\":" << x4Speedup
+              << ",\"macroX3ParallelEfficiency\":" << x3Efficiency
               << ",\"macroX4ParallelEfficiency\":" << x4Efficiency
               << ",\"macroLayerThroughputFractionOfDirectX8\":" << macroLayerFraction
               << ",\"valid\":" << (valid ? "true" : "false")
