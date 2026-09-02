@@ -109,7 +109,7 @@ int main() {
     // PC/step/status and partial register effects exactly.
     XECMachineState faultExpected{};
     faultExpected.programCounter = traceFastPC;
-    faultExpected.registers[8] = 8;  // one byte past the only valid 8-byte load.
+    faultExpected.registers[8] = 8;
     faultExpected.registers[0] = 7;
     faultExpected.registers[1] = 11;
     XECMachineState faultActual = faultExpected;
@@ -130,6 +130,60 @@ int main() {
     assert(faultTelemetry.fallbackInstructions == 0);
     assert(faultTelemetry.residentRegisterMask == 0x3U);
     assert(faultTelemetry.residentFlushes == 0);
+
+    // Taken branch into the interior of an unprepared span must materialize
+    // resident state, execute only the required scalar instruction, and then
+    // re-enter the following canonical region.
+    std::vector<XIRInstruction> sideExitSource;
+    appendRecurrence(sideExitSource, 4);               // 0..31
+    sideExitSource.push_back(op(XIROpcode::Load64, 9, 8, 0, 0));       // 32
+    sideExitSource.push_back(op(XIROpcode::Add, 9, 9, 0));             // 33
+    sideExitSource.push_back(op(XIROpcode::Store64, 0, 8, 9, 0));      // 34
+    sideExitSource.push_back(op(XIROpcode::CompareEqual, 0, 9, 9));    // 35 true
+    sideExitSource.push_back(op(XIROpcode::BranchIf, 0, 0, 0, 38));    // 36
+    sideExitSource.push_back(op(XIROpcode::MoveImmediate, 11, 0, 0, 1)); // 37 skipped
+    sideExitSource.push_back(op(XIROpcode::MoveImmediate, 11, 0, 0, 2)); // 38 executed
+    appendRecurrence(sideExitSource, 4);               // 39..
+
+    constexpr uint32_t sideLiveOut = liveOut | (uint32_t{1} << 11);
+    XECPreparedProgram sideExitPrepared;
+    assert(engine.prepare(
+        sideExitSource, sideExitPrepared, diagnostic,
+        {.boundaryLiveRegisterMask = sideLiveOut,
+         .enableCanonicalAOT = true,
+         .enableDispatchlessWaves = true,
+         .enablePreparedTraceFastPath = true,
+         .enableTraceRegisterResidency = true,
+         .fallbackSliceInstructions = 8}));
+    XECMachineState sideExpected{};
+    sideExpected.registers[0] = 17;
+    sideExpected.registers[1] = 29;
+    sideExpected.registers[8] = 0;
+    XECMachineState sideActual = sideExpected;
+    std::array<std::byte, 8> sideExpectedMemory{};
+    std::array<std::byte, 8> sideActualMemory{};
+    const auto sideRef = replicated.execute(
+        *sideExitPrepared.compiled(), sideExpectedMemory, sideExpected,
+        sideExitSource.size());
+    XECPreparedExecutionTelemetry sideTelemetry;
+    const auto sideRun = engine.execute(
+        sideExitPrepared, sideActualMemory, sideActual,
+        sideExitSource.size(), &sideTelemetry);
+    assert(sideRun.status == sideRef.status);
+    assert(sideActual.programCounter == sideExpected.programCounter);
+    assert(sideActual.steps == sideExpected.steps);
+    assert(sideActual.status == sideExpected.status);
+    assert(sideActual.registers[0] == sideExpected.registers[0]);
+    assert(sideActual.registers[1] == sideExpected.registers[1]);
+    assert(sideActual.registers[9] == sideExpected.registers[9]);
+    assert(sideActual.registers[11] == 2);
+    assert(sideActual.registers[11] == sideExpected.registers[11]);
+    assert(std::memcmp(sideActualMemory.data(), sideExpectedMemory.data(), 8) == 0);
+    assert(sideTelemetry.traceFastInstructions == 5);
+    assert(sideTelemetry.replicatedInstructions == 1);
+    assert(sideTelemetry.fallbackInstructions == 1);
+    assert(sideTelemetry.residentRegisterMask == 0x3U);
+    assert(sideTelemetry.residentFlushes == 2);
 
     // The facade must remain correct when all experimental fast paths are disabled.
     XECPreparedProgram conservative;
