@@ -80,7 +80,6 @@ int main() {
     assert(actual.programCounter == expected.programCounter);
     assert(actual.steps == expected.steps);
 
-    // Partial budgets must preserve the ordinary instruction-granularity path.
     XECMachineState partialExpected{};
     partialExpected.registers[0] = 11;
     partialExpected.registers[1] = 29;
@@ -94,7 +93,6 @@ int main() {
     assert(partialActual.programCounter == partialExpected.programCounter);
     assert(partialActual.steps == partialExpected.steps);
 
-    // Persistent pair state must remain semantically identical for distinct lanes.
     XECMachineState first{};
     first.registers[0] = 7;
     first.registers[1] = 19;
@@ -122,9 +120,6 @@ int main() {
     assert(secondActual.registers[0] == secondExpected.registers[0]);
     assert(secondActual.registers[1] == secondExpected.registers[1]);
 
-    // The scalable SoA batch must preserve eight independent contexts. On NEON
-    // this executes as four interleaved vectors; on other hosts it may use the
-    // scalar compatibility path while preserving identical semantics.
     std::array<XECMachineState, 8> batchInput{};
     std::array<XECMachineState, 8> batchExpected{};
     for (uint32_t lane = 0; lane < batchInput.size(); ++lane) {
@@ -145,7 +140,14 @@ int main() {
     std::array<XECMachineState, 8> batchActual{};
     assert(unpackXECVectorBatchState(batch, batchActual));
     assert(batchResult.contextCount == 8);
-    assert(batchResult.kernelCoveredInstructionsPerContext == source.size());
+    if (batchResult.backend == XECVectorBackend::NEON128) {
+        assert(batchResult.vectorCount == 4);
+        assert(batchResult.kernelCoveredInstructionsPerContext == source.size());
+    } else {
+        assert(batchResult.backend == XECVectorBackend::Scalar);
+        assert(batchResult.vectorCount == 0);
+        assert(batchResult.kernelCoveredInstructionsPerContext == 0);
+    }
     for (uint32_t lane = 0; lane < batchActual.size(); ++lane) {
         assert(batchResult.status[lane] == XECStatus::BudgetExhausted);
         assert(batchActual[lane].registers[0] == batchExpected[lane].registers[0]);
