@@ -131,19 +131,20 @@ int main() {
     assert(faultTelemetry.residentRegisterMask == 0x3U);
     assert(faultTelemetry.residentFlushes == 0);
 
-    // Taken branch into the interior of an unprepared span must materialize
-    // resident state, execute only the required scalar instruction, and then
-    // re-enter the following canonical region.
+    // Taken branch to a one-instruction scalar side exit must materialize
+    // resident state, execute only that instruction, then re-enter the following
+    // canonical region. The scalar Store64 deliberately breaks the pure region
+    // so the expected re-entry boundary is real rather than assumed by the test.
     std::vector<XIRInstruction> sideExitSource;
-    appendRecurrence(sideExitSource, 4);               // 0..31
-    sideExitSource.push_back(op(XIROpcode::Load64, 9, 8, 0, 0));       // 32
-    sideExitSource.push_back(op(XIROpcode::Add, 9, 9, 0));             // 33
-    sideExitSource.push_back(op(XIROpcode::Store64, 0, 8, 9, 0));      // 34
-    sideExitSource.push_back(op(XIROpcode::CompareEqual, 0, 9, 9));    // 35 true
-    sideExitSource.push_back(op(XIROpcode::BranchIf, 0, 0, 0, 38));    // 36
+    appendRecurrence(sideExitSource, 4);                             // 0..31
+    sideExitSource.push_back(op(XIROpcode::Load64, 9, 8, 0, 0));   // 32
+    sideExitSource.push_back(op(XIROpcode::Add, 9, 9, 0));         // 33
+    sideExitSource.push_back(op(XIROpcode::Store64, 0, 8, 9, 0));  // 34
+    sideExitSource.push_back(op(XIROpcode::CompareEqual, 0, 9, 9)); // 35 true
+    sideExitSource.push_back(op(XIROpcode::BranchIf, 0, 0, 0, 38)); // 36
     sideExitSource.push_back(op(XIROpcode::MoveImmediate, 11, 0, 0, 1)); // 37 skipped
-    sideExitSource.push_back(op(XIROpcode::MoveImmediate, 11, 0, 0, 2)); // 38 executed
-    appendRecurrence(sideExitSource, 4);               // 39..
+    sideExitSource.push_back(op(XIROpcode::Store64, 0, 8, 0, 0));  // 38 scalar side exit
+    appendRecurrence(sideExitSource, 4);                            // 39..
 
     constexpr uint32_t sideLiveOut = liveOut | (uint32_t{1} << 11);
     XECPreparedProgram sideExitPrepared;
@@ -176,9 +177,10 @@ int main() {
     assert(sideActual.registers[0] == sideExpected.registers[0]);
     assert(sideActual.registers[1] == sideExpected.registers[1]);
     assert(sideActual.registers[9] == sideExpected.registers[9]);
-    assert(sideActual.registers[11] == 2);
+    assert(sideActual.registers[11] == 0);
     assert(sideActual.registers[11] == sideExpected.registers[11]);
     assert(std::memcmp(sideActualMemory.data(), sideExpectedMemory.data(), 8) == 0);
+    assert(sideTelemetry.canonicalInstructions == 64);
     assert(sideTelemetry.traceFastInstructions == 5);
     assert(sideTelemetry.replicatedInstructions == 1);
     assert(sideTelemetry.fallbackInstructions == 1);
