@@ -1,126 +1,96 @@
-# Integrating MosaicXEC
+# MosaicXEC integration
 
-MosaicXEC is an external execution engine with deep host integration through explicit provider contracts. The engine must not depend on host-specific loader, process, graphics, UI, lifecycle, or guest-ISA translator implementations.
+MosaicXEC is an AOT-only heterogeneous execution backend. Frontends lower work to XIR; XEC owns validation, preparation, backend selection and execution. No public API returns an executable host pointer and no runtime host-code generation is required.
 
-## Dependency direction
+## Preferred embedding surface
 
-```text
-host application / runtime
-        |            \
-        |             +--> guest frontend / translator
-        |                         |
-        |                        XIR
-        |                         |
-        +------------------> MosaicXEC
-                              |
-                   cache / traces / scheduler
-                       CPU / accelerators
-```
-
-The host adapter may be tightly integrated with its application. Only dependency direction is constrained: MosaicXEC never includes application-private types and never depends on a guest-specific translator.
-
-## CMake package
-
-Installed consumption:
-
-```cmake
-find_package(MosaicXEC CONFIG REQUIRED)
-target_link_libraries(my_runtime PRIVATE mosaicxec::core)
-```
-
-For repository/superproject development, the same public target is available after `add_subdirectory()`:
-
-```cmake
-add_subdirectory(path/to/MosaicXEC)
-target_link_libraries(my_runtime PRIVATE mosaicxec::core)
-```
-
-Apple hosts that use the accelerator backend link `mosaicxec::metal` in addition to `mosaicxec::core`.
-
-Applications should link public MosaicXEC targets rather than reaching into its source tree.
-
-## Process-owned resources
-
-Some platform resources are naturally owned by the embedding process. MosaicXEC accepts these through `XECHostServices`.
+For new runtimes and emulators, use `XECExecutionEngine` rather than binding directly to individual execution tiers.
 
 ```cpp
-#include <mosaic/exec/XECHostServices.h>
+#include <mosaic/exec/XECExecutionEngine.h>
 
-mosaic::exec::XECHostServices services;
-services.userContext = appContext;
-services.nativeMetalDevice = [](void* context) noexcept -> void* {
-    return static_cast<AppContext*>(context)->nativeMetalDevice();
-};
-mosaic::exec::setXECHostServices(services);
+mosaic::exec::XECExecutionEngine engine;
+mosaic::exec::XECPreparedProgram program;
+std::string diagnostic;
+
+if (!engine.prepare(xir, program, diagnostic)) {
+    // Translation/preparation failure.
+}
+
+mosaic::exec::XECMachineState state{};
+auto result = engine.execute(program, guestMemory, state, instructionBudget);
 ```
 
-The returned Metal device is borrowed. MosaicXEC does not release it.
+`XECExecutionEngine` owns:
 
-For Mosaic this means XEC reuses the existing process-wide `GraphicsBridge::nativeMetalDevice()` rather than creating a parallel Metal ownership domain.
+- XIR validation;
+- optimized execution-plan caching;
+- canonical AOT admission;
+- trace-fast segmentation;
+- dispatchless-wave planning;
+- replicated fallback;
+- re-entry into faster tiers after uncovered work.
 
-## Translator boundary
+Correctness must never depend on canonical coverage.
 
-MosaicXEC deliberately does **not** ship a generic `dbt` target. Guest decoding and translation products live outside the execution engine.
+## JIT-style migration
 
-Within the Mosaic project family:
-
-- `CTRLZer0/MosaicX86-64` owns x86-64 decoding/addressing, its `TranslationEngine`, x86-64 -> AArch64 AOT compilation, translated artifacts/carriers, Darwin x86-64 ABI/runtime and x86-specific tests/tooling.
-- MosaicXEC owns guest-agnostic XIR execution, caches, traces, profiling, scheduling, CPU execution and accelerator tiers.
-- Mosaic owns product/runtime orchestration, reusable loader/process infrastructure, signing, graphics ownership, runner isolation and mobile-host integration.
-
-The intended rule is:
-
-> MosaicX86-64 generates/translates; MosaicXEC executes/optimizes; Mosaic orchestrates.
-
-MosaicX86-64 may consume MosaicXEC public execution contracts when useful, but MosaicXEC must never depend back on MosaicX86-64.
-
-## What remains host/frontend-owned
-
-A host or frontend should normally keep:
-
-- guest ISA or bytecode decoding;
-- ISA-specific lowering/translation policy;
-- process and application lifecycle;
-- executable/dynamic-code intent policy;
-- loader and image ownership;
-- graphics presentation ownership;
-- application sandbox/policy decisions;
-- host-specific logging and UI;
-- integration glue that maps invalidation/lifecycle events into MosaicXEC.
-
-## What belongs in MosaicXEC
-
-The reusable engine owns:
-
-- XIR and canonical XIR semantics;
-- structural validation, effects, liveness and dataflow;
-- generational translation identities and caches;
-- trace selection/materialization/planning;
-- profiling and adaptive cost modelling;
-- CPU scalar/superinstruction execution;
-- accelerator admission/scheduling;
-- Metal Hot/Dataflow/Stitched implementations;
-- in-flight ownership and guest-memory hazard tracking;
-- Virtual JIT metadata/gateway contracts;
-- backend telemetry and benchmark surfaces.
-
-## Mosaic integration target
-
-The intended Mosaic dependency shape is:
+Existing DBT/JIT integrations can map their lifecycle onto `XECJITBridge`:
 
 ```text
-                       Mosaic
-       loader / process / signing / graphics / runtime
-                 /                         \
-                /                           \
-       MosaicX86-64                     MosaicXEC
- x86 frontend + AOT/runtime       generic execution backend
-                \                           /
-                 \------ public contracts-/
+traditional JIT                 MosaicXEC
+---------------------------     ------------------------------
+emit host code                  lower guest work to XIR
+finalize block                  prepare/publish XIR
+store executable pointer        store opaque prepared handle
+call host block                 execute prepared handle
+invalidate code cache           invalidate guest generation
+release code                    release prepared handle
 ```
 
-Mosaic-specific adapters bind host services, lifecycle/invalidation and product policy. XEC implementation files should no longer be duplicated inside Mosaic once the external dependency path is enabled.
+The bridge is generation-aware and deliberately does not expose executable memory.
 
-## Versioning
+## Emulator boundary
 
-Consumers should pin MosaicXEC to a tested version or commit. The C++ ABI is still research-grade; stable package target names do not yet imply a stable binary ABI.
+Guest frontends should own:
+
+- instruction decoding;
+- guest architectural semantics;
+- block/trace identity;
+- guest-memory lifetime;
+- helper/syscall implementation;
+- executable-code invalidation.
+
+They should not encode policy around:
+
+- a particular canonical kernel;
+- x8 SIMD topology;
+- macro-lane width;
+- CPU-vs-Metal choice;
+- benchmark-specific recurrence structure.
+
+See `emulator-integration-contract.md` for the frozen PR #6 emulator-facing contract and the first real-emulation benchmark gate.
+
+## Adaptive scheduling
+
+`XECAdaptiveScheduler` is the single scheduling authority. It consumes factual execution evidence and recomputes policy rather than persisting live scheduling decisions.
+
+Backend CPU/Metal timing remains available through the existing adaptive cost model. PR #6 also adds runtime CPU-throughput-shape evidence for canonical x8/macro execution. Shape candidates are compared by normalized nanoseconds per real dynamic XIR, so different macro widths remain comparable.
+
+With insufficient CPU-shape evidence, the scheduler selects conservative `Vector4 x1` rather than guessing a device-specific optimum.
+
+## Persistent evidence
+
+`XECPersistentState` stores stable workload/trace/backend evidence under caller-owned persistent identities. Runtime guest addresses are not persistent identities.
+
+CPU topology/width evidence introduced by PR #6 is intentionally not added to the persistent-state wire format yet. Real emulator traces should establish which shape dimensions remain valid across process restarts, emulator revisions and hardware environments before the format is extended.
+
+## Performance reporting
+
+Always distinguish:
+
+- single-context raw dynamic XIR/s;
+- aggregate raw XIR/s across real independent contexts;
+- source-equivalent throughput where XIR is not executed directly.
+
+Synthetic canonical throughput is a backend ceiling, not an application-level JIT comparison.

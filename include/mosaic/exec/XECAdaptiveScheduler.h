@@ -11,9 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <shared_mutex>
 #include <span>
+#include <unordered_map>
 
 #include <mosaic/exec/XECAdaptiveCostModel.h>
+#include <mosaic/exec/XECCPUExecutionShape.h>
 #include <mosaic/exec/XECProfiler.h>
 
 namespace mosaic::exec {
@@ -30,6 +33,36 @@ struct XECAdaptiveExecutionSample {
     size_t readyContexts = 1;
     bool resident = false;
     XECExecutionTiming timing{};
+};
+
+/// Factual CPU-shape timing. `dynamicInstructions` is the total real dynamic XIR
+/// completed by the measured dispatch, so widths that complete different amounts
+/// of work can be compared by normalized cost rather than raw latency alone.
+struct XECCPUExecutionShapeSample {
+    XECCPUExecutionShape shape{};
+    uint32_t batchDepth = 1;
+    uint64_t dynamicInstructions = 0;
+    uint64_t elapsedNanoseconds = 0;
+};
+
+struct XECCPUExecutionShapeEstimate {
+    uint64_t samples = 0;
+    double estimatedBatchNanoseconds = 0.0;
+    double estimatedNanosecondsPerXIR = 0.0;
+    uint64_t bestBatchNanoseconds = 0;
+};
+
+enum class XECCPUExecutionShapeDecisionReason : uint8_t {
+    SafeDefault = 0,
+    MeasuredWinner,
+    InsufficientEvidence,
+};
+
+struct XECCPUExecutionShapeDecision {
+    XECCPUExecutionShape shape{};
+    XECCPUExecutionShapeDecisionReason reason =
+        XECCPUExecutionShapeDecisionReason::SafeDefault;
+    double estimatedNanosecondsPerXIR = 0.0;
 };
 
 struct XECAdaptiveSchedulerEvidence {
@@ -60,6 +93,30 @@ public:
         size_t contextCount,
         uint64_t expectedRemainingExecutions,
         const XECVariantAvailability& availability) const;
+
+    /// Records one measured canonical CPU throughput shape. This evidence is
+    /// runtime-scoped in this PR: persistent backend evidence keeps its existing
+    /// stable format until real emulator workloads establish a durable CPU-shape
+    /// persistence schema.
+    [[nodiscard]] bool recordCPUExecutionShape(
+        XECWorkloadKey key,
+        const XECCPUExecutionShapeSample& sample);
+
+    [[nodiscard]] std::optional<XECCPUExecutionShapeEstimate> estimateCPUExecutionShape(
+        XECWorkloadKey key,
+        XECCPUExecutionShape shape,
+        uint32_t batchDepth) const;
+
+    /// Chooses the measured throughput winner among shapes that fit the currently
+    /// ready contexts. Selection is based on ns / real dynamic XIR, not dispatch
+    /// latency, so x3 and x4 remain comparable even though they complete 24 vs 32
+    /// contexts per parallel wave. With no trustworthy evidence the conservative
+    /// Vector4 x1 shape is returned.
+    [[nodiscard]] std::optional<XECCPUExecutionShapeDecision> decideCPUExecutionShape(
+        XECWorkloadKey key,
+        size_t readyContexts,
+        uint32_t batchDepth,
+        XECCPUExecutionShapeAvailability availability = {}) const;
 
     [[nodiscard]] std::optional<XECWorkloadTelemetry> telemetry(
         XECWorkloadKey key) const;
@@ -114,8 +171,30 @@ public:
     }
 
 private:
+    struct CPUShapeKey {
+        XECWorkloadKey workload{};
+        XECCPUX8Topology topology = XECCPUX8Topology::Vector4;
+        uint32_t macroWidth = 1;
+        uint32_t batchDepthBucket = 1;
+        [[nodiscard]] bool operator==(const CPUShapeKey&) const noexcept = default;
+    };
+    struct CPUShapeKeyHash {
+        [[nodiscard]] size_t operator()(const CPUShapeKey&) const noexcept;
+    };
+    struct CPUShapeStats {
+        uint64_t samples = 0;
+        double ewmaBatchNanoseconds = 0.0;
+        double ewmaNanosecondsPerXIR = 0.0;
+        uint64_t bestBatchNanoseconds = 0;
+    };
+
+    [[nodiscard]] static uint32_t cpuShapeBatchDepthBucket(uint32_t batchDepth) noexcept;
+
     XECProfiler profiler_;
     XECAdaptiveCostModel costModel_;
+    XECAdaptiveCostConfig cpuShapeConfig_{};
+    mutable std::shared_mutex cpuShapeMutex_;
+    std::unordered_map<CPUShapeKey, CPUShapeStats, CPUShapeKeyHash> cpuShapeCosts_;
 };
 
 }  // namespace mosaic::exec
