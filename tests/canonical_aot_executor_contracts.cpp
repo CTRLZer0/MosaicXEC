@@ -11,6 +11,7 @@
 #include <mosaic/exec/XECCanonicalKernelPlan.h>
 #include <mosaic/exec/XECExecutionPlanCache.h>
 #include <mosaic/exec/XECReplicatedExecutor.h>
+#include <mosaic/exec/XECVectorBatchState.h>
 #include <mosaic/exec/XECVectorState.h>
 
 using namespace mosaic::exec;
@@ -120,6 +121,38 @@ int main() {
     assert(firstActual.registers[1] == firstExpected.registers[1]);
     assert(secondActual.registers[0] == secondExpected.registers[0]);
     assert(secondActual.registers[1] == secondExpected.registers[1]);
+
+    // The scalable SoA batch must preserve eight independent contexts. On NEON
+    // this executes as four interleaved vectors; on other hosts it may use the
+    // scalar compatibility path while preserving identical semantics.
+    std::array<XECMachineState, 8> batchInput{};
+    std::array<XECMachineState, 8> batchExpected{};
+    for (uint32_t lane = 0; lane < batchInput.size(); ++lane) {
+        batchInput[lane].registers[0] = 13U + lane * 0x10001U;
+        batchInput[lane].registers[1] = 31U + lane * 0x20003U;
+        batchExpected[lane] = batchInput[lane];
+        assert(replicated.execute(
+            *program, memory, batchExpected[lane], source.size()).status ==
+            XECStatus::BudgetExhausted);
+    }
+
+    XECVectorBatchState batch{};
+    assert(packXECVectorBatchState(batchInput, batch));
+    assert(batch.contextCount == 8);
+    assert(batch.lockstep());
+    const auto batchResult = executor.executePackedBatch(
+        *program, canonical, aot, memory, batch, source.size());
+    std::array<XECMachineState, 8> batchActual{};
+    assert(unpackXECVectorBatchState(batch, batchActual));
+    assert(batchResult.contextCount == 8);
+    assert(batchResult.kernelCoveredInstructionsPerContext == source.size());
+    for (uint32_t lane = 0; lane < batchActual.size(); ++lane) {
+        assert(batchResult.status[lane] == XECStatus::BudgetExhausted);
+        assert(batchActual[lane].registers[0] == batchExpected[lane].registers[0]);
+        assert(batchActual[lane].registers[1] == batchExpected[lane].registers[1]);
+        assert(batchActual[lane].programCounter == batchExpected[lane].programCounter);
+        assert(batchActual[lane].steps == batchExpected[lane].steps);
+    }
 
     return 0;
 }
