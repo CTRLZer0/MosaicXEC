@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -90,7 +91,9 @@ public:
     [[nodiscard]] uint64_t instructionBudget() const noexcept {
         return instructionBudget_;
     }
-    [[nodiscard]] size_t regionCount() const noexcept { return regionIndices_.size(); }
+    [[nodiscard]] std::size_t regionCount() const noexcept {
+        return regionIndices_.size();
+    }
 
 private:
     friend bool buildXECCanonicalAOTBatchPath(
