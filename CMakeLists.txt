@@ -159,26 +159,19 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/MosaicXECConfigVersion.cmake"
     DESTINATION "${MOSAICXEC_INSTALL_CMAKEDIR}")
 
+function(mosaicxec_add_benchmark target source)
+    add_executable(${target} ${source})
+    target_link_libraries(${target} PRIVATE mosaicxec::core)
+    mosaicxec_warnings(${target})
+endfunction()
+
 if(MOSAICXEC_BUILD_BENCHMARKS)
-    add_executable(mosaicxec-cpu-bench tools/xec-cpu-bench/main.cpp)
-    target_link_libraries(mosaicxec-cpu-bench PRIVATE mosaicxec::core)
-    mosaicxec_warnings(mosaicxec-cpu-bench)
-
-    add_executable(mosaicxec-vector-bench tools/xec-vector-bench/main.cpp)
-    target_link_libraries(mosaicxec-vector-bench PRIVATE mosaicxec::core)
-    mosaicxec_warnings(mosaicxec-vector-bench)
-
-    add_executable(mosaicxec-packed-pair-bench tools/xec-packed-pair-bench/main.cpp)
-    target_link_libraries(mosaicxec-packed-pair-bench PRIVATE mosaicxec::core)
-    mosaicxec_warnings(mosaicxec-packed-pair-bench)
-
-    add_executable(mosaicxec-canonical-aot-bench tools/xec-canonical-aot-bench/main.cpp)
-    target_link_libraries(mosaicxec-canonical-aot-bench PRIVATE mosaicxec::core)
-    mosaicxec_warnings(mosaicxec-canonical-aot-bench)
-
-    add_executable(mosaicxec-native-reference-bench tools/xec-native-reference-bench/main.cpp)
-    target_link_libraries(mosaicxec-native-reference-bench PRIVATE mosaicxec::core)
-    mosaicxec_warnings(mosaicxec-native-reference-bench)
+    mosaicxec_add_benchmark(mosaicxec-cpu-bench tools/xec-cpu-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-vector-bench tools/xec-vector-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-packed-pair-bench tools/xec-packed-pair-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-canonical-aot-bench tools/xec-canonical-aot-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-native-reference-bench tools/xec-native-reference-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-mixed-trace-bench tools/xec-mixed-trace-bench/main.cpp)
 
     if(TARGET mosaicxec_metal)
         add_executable(mosaicxec-bench tools/xec-bench/main.cpp)
@@ -187,65 +180,28 @@ if(MOSAICXEC_BUILD_BENCHMARKS)
     endif()
 endif()
 
+function(mosaicxec_add_contract target source)
+    add_executable(${target} ${source})
+    target_link_libraries(${target} PRIVATE mosaicxec::core)
+    add_test(NAME ${target} COMMAND ${target})
+endfunction()
+
 if(MOSAICXEC_BUILD_TESTS)
     enable_testing()
-    add_executable(mosaicxec_core_contracts tests/core_contracts.cpp)
-    target_link_libraries(mosaicxec_core_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_core_contracts COMMAND mosaicxec_core_contracts)
-
-    add_executable(mosaicxec_host_services_contracts tests/host_services_contracts.cpp)
-    target_link_libraries(mosaicxec_host_services_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_host_services_contracts COMMAND mosaicxec_host_services_contracts)
-
-    add_executable(mosaicxec_translation_cache_contracts tests/translation_cache_contracts.cpp)
-    target_link_libraries(mosaicxec_translation_cache_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_translation_cache_contracts COMMAND mosaicxec_translation_cache_contracts)
-
-    add_executable(mosaicxec_execution_contracts tests/execution_contracts.cpp)
-    target_link_libraries(mosaicxec_execution_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_execution_contracts COMMAND mosaicxec_execution_contracts)
-
-    add_executable(mosaicxec_cpu_region_contracts tests/cpu_region_contracts.cpp)
-    target_link_libraries(mosaicxec_cpu_region_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_cpu_region_contracts COMMAND mosaicxec_cpu_region_contracts)
-
-    add_executable(mosaicxec_region_optimizer_contracts tests/region_optimizer_contracts.cpp)
-    target_link_libraries(mosaicxec_region_optimizer_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_region_optimizer_contracts COMMAND mosaicxec_region_optimizer_contracts)
-
-    add_executable(mosaicxec_execution_plan_cache_contracts tests/execution_plan_cache_contracts.cpp)
-    target_link_libraries(mosaicxec_execution_plan_cache_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_execution_plan_cache_contracts COMMAND mosaicxec_execution_plan_cache_contracts)
-
-    add_executable(mosaicxec_static_stencil_contracts tests/static_stencil_contracts.cpp)
-    target_link_libraries(mosaicxec_static_stencil_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_static_stencil_contracts COMMAND mosaicxec_static_stencil_contracts)
-
-    add_executable(mosaicxec_replicated_executor_contracts tests/replicated_executor_contracts.cpp)
-    target_link_libraries(mosaicxec_replicated_executor_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_replicated_executor_contracts COMMAND mosaicxec_replicated_executor_contracts)
-
-    add_executable(mosaicxec_vector_kernel_contracts tests/vector_kernel_contracts.cpp)
-    target_link_libraries(mosaicxec_vector_kernel_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_vector_kernel_contracts COMMAND mosaicxec_vector_kernel_contracts)
-
-    add_executable(mosaicxec_canonical_kernel_plan_contracts tests/canonical_kernel_plan_contracts.cpp)
-    target_link_libraries(mosaicxec_canonical_kernel_plan_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_canonical_kernel_plan_contracts COMMAND mosaicxec_canonical_kernel_plan_contracts)
-
-    add_executable(mosaicxec_canonical_aot_executor_contracts tests/canonical_aot_executor_contracts.cpp)
-    target_link_libraries(mosaicxec_canonical_aot_executor_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_canonical_aot_executor_contracts COMMAND mosaicxec_canonical_aot_executor_contracts)
-
-    add_executable(mosaicxec_canonical_coverage_contracts tests/canonical_coverage_contracts.cpp)
-    target_link_libraries(mosaicxec_canonical_coverage_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_canonical_coverage_contracts COMMAND mosaicxec_canonical_coverage_contracts)
-
-    add_executable(mosaicxec_execution_engine_contracts tests/execution_engine_contracts.cpp)
-    target_link_libraries(mosaicxec_execution_engine_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_execution_engine_contracts COMMAND mosaicxec_execution_engine_contracts)
-
-    add_executable(mosaicxec_packed_vector_state_contracts tests/packed_vector_state_contracts.cpp)
-    target_link_libraries(mosaicxec_packed_vector_state_contracts PRIVATE mosaicxec::core)
-    add_test(NAME mosaicxec_packed_vector_state_contracts COMMAND mosaicxec_packed_vector_state_contracts)
+    mosaicxec_add_contract(mosaicxec_core_contracts tests/core_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_host_services_contracts tests/host_services_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_translation_cache_contracts tests/translation_cache_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_execution_contracts tests/execution_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_cpu_region_contracts tests/cpu_region_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_region_optimizer_contracts tests/region_optimizer_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_execution_plan_cache_contracts tests/execution_plan_cache_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_static_stencil_contracts tests/static_stencil_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_replicated_executor_contracts tests/replicated_executor_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_vector_kernel_contracts tests/vector_kernel_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_canonical_kernel_plan_contracts tests/canonical_kernel_plan_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_canonical_aot_executor_contracts tests/canonical_aot_executor_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_canonical_coverage_contracts tests/canonical_coverage_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_execution_engine_contracts tests/execution_engine_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_jit_bridge_program_contracts tests/jit_bridge_program_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_packed_vector_state_contracts tests/packed_vector_state_contracts.cpp)
 endif()
