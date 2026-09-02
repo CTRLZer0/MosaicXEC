@@ -114,24 +114,7 @@ inline void executeRecurrence8NEON(uint64x2_t& s0, uint64x2_t& s1,
         s1 = veorq_u64(s1, s0);
     }
 }
-#endif
 
-void executeScalarKernel(const XECCanonicalKernelRegion& canonicalRegion,
-                         const XECCanonicalAOTRegion& planned,
-                         const XECCompiledRegion& region,
-                         XECMachineState& state) noexcept {
-    const uint8_t r0 = canonicalRegion.slotToRegister[0];
-    const uint8_t r1 = canonicalRegion.slotToRegister[1];
-    uint64_t s0 = state.registers[r0];
-    uint64_t s1 = state.registers[r1];
-    executeRecurrence8Scalar(s0, s1, planned.repetitionCount);
-    state.registers[r0] = s0;
-    state.registers[r1] = s1;
-    state.programCounter = static_cast<uint64_t>(region.startPC) + region.instructionCount;
-    state.steps += region.instructionCount;
-}
-
-#if MOSAICXEC_CANONICAL_HAS_NEON128
 void executePackedKernel(const XECCanonicalKernelRegion& canonicalRegion,
                          const XECCanonicalAOTRegion& planned,
                          const XECCompiledRegion& region,
@@ -189,29 +172,50 @@ bool buildXECCanonicalAOTPlan(const XECCompiledProgram& program,
     return true;
 }
 
+bool XECCanonicalAOTCPUExecutor::executeRegionValues(
+    const XECCompiledProgram& program,
+    const XECCanonicalKernelPlan& canonical,
+    const XECCanonicalAOTPlan& plan,
+    uint32_t regionIndex,
+    uint64_t& slot0,
+    uint64_t& slot1) const noexcept {
+    if (!plansMatch(program, canonical, plan) ||
+        regionIndex >= program.regions.size() ||
+        regionIndex >= canonical.regions.size() ||
+        regionIndex >= plan.regions.size())
+        return false;
+    const auto& planned = plan.regions[regionIndex];
+    if (!planned.enabled || planned.kind != XECCanonicalAOTKernelKind::Recurrence8)
+        return false;
+    executeRecurrence8Scalar(slot0, slot1, planned.repetitionCount);
+    return true;
+}
+
 bool XECCanonicalAOTCPUExecutor::executeRegion(
     const XECCompiledProgram& program,
     const XECCanonicalKernelPlan& canonical,
     const XECCanonicalAOTPlan& plan,
     uint32_t regionIndex,
     XECMachineState& state) const noexcept {
-    if (!plansMatch(program, canonical, plan) ||
-        regionIndex >= program.regions.size() ||
+    if (regionIndex >= program.regions.size() ||
         regionIndex >= canonical.regions.size() ||
-        regionIndex >= plan.regions.size() ||
         state.status != static_cast<uint32_t>(XECStatus::Running))
         return false;
-
     const auto& region = program.regions[regionIndex];
     const auto& canonicalRegion = canonical.regions[regionIndex];
-    const auto& planned = plan.regions[regionIndex];
-    if (!planned.enabled ||
-        planned.kind != XECCanonicalAOTKernelKind::Recurrence8 ||
-        region.startPC != state.programCounter ||
-        region.instructionCount == 0)
+    if (region.startPC != state.programCounter || region.instructionCount == 0)
         return false;
 
-    executeScalarKernel(canonicalRegion, planned, region, state);
+    const uint8_t r0 = canonicalRegion.slotToRegister[0];
+    const uint8_t r1 = canonicalRegion.slotToRegister[1];
+    uint64_t s0 = state.registers[r0];
+    uint64_t s1 = state.registers[r1];
+    if (!executeRegionValues(program, canonical, plan, regionIndex, s0, s1))
+        return false;
+    state.registers[r0] = s0;
+    state.registers[r1] = s1;
+    state.programCounter = static_cast<uint64_t>(region.startPC) + region.instructionCount;
+    state.steps += region.instructionCount;
     return true;
 }
 
