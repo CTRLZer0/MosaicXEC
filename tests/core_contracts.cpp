@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <mosaic/exec/XECBatchGeometry.h>
 #include <mosaic/exec/XIRAnalysis.h>
 #include <mosaic/exec/XIRDataflow.h>
 #include <mosaic/exec/XIRLiveness.h>
@@ -51,5 +52,19 @@ int main() {
     assert(footprintA.writesMemory());
     assert(footprintB.readsMemory());
     assert(!xirMemoryFootprintsConflict(footprintA, footprintB));
+
+    const auto batch0 = xecCPUVectorBatchGeometry(0);
+    assert(!batch0.vectorized() && batch0.scalarTailContexts == 0);
+    const auto batch1 = xecCPUVectorBatchGeometry(1);
+    assert(!batch1.vectorized() && batch1.scalarTailContexts == 1);
+    const auto batch5 = xecCPUVectorBatchGeometry(5);
+    assert(batch5.vectorizedContexts == 4 && batch5.vectorCount == 2 &&
+           batch5.scalarTailContexts == 1);
+    const auto batch8 = xecCPUVectorBatchGeometry(8);
+    assert(batch8.vectorizedContexts == 8 && batch8.vectorCount == 4 &&
+           batch8.scalarTailContexts == 0);
+    const auto batch12 = xecCPUVectorBatchGeometry(12);
+    assert(batch12.vectorizedContexts == 8 && batch12.vectorCount == 4 &&
+           batch12.scalarTailContexts == 4);
     return 0;
 }
