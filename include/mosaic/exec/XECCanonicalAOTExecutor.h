@@ -59,10 +59,6 @@ struct XECCanonicalAOTPackedResult {
     }
 };
 
-/// Matches canonical regions against the finite signed kernel catalog. The
-/// current catalog deliberately contains only patterns with a concrete measured
-/// motivation; it must grow from trace evidence rather than opcode cartesian
-/// products.
 [[nodiscard]] bool buildXECCanonicalAOTPlan(
     const XECCompiledProgram& program,
     const XECCanonicalKernelPlan& canonical,
@@ -71,10 +67,19 @@ struct XECCanonicalAOTPackedResult {
 
 class XECCanonicalAOTCPUExecutor {
 public:
+    /// Executes the current two-live-value kernel without touching architectural
+    /// register storage, PC, steps or status. Prepared trace engines use this to
+    /// keep hot live values resident across canonical/memory/control segments.
+    [[nodiscard]] bool executeRegionValues(
+        const XECCompiledProgram& program,
+        const XECCanonicalKernelPlan& canonical,
+        const XECCanonicalAOTPlan& plan,
+        uint32_t regionIndex,
+        uint64_t& slot0,
+        uint64_t& slot1) const noexcept;
+
     /// Executes one already-selected canonical region without converting a
-    /// successful region boundary into BudgetExhausted. Prepared trace engines
-    /// use this entry to keep architectural state logically resident while
-    /// crossing multiple AOT/memory/control segments. It never falls back.
+    /// successful region boundary into BudgetExhausted. It never falls back.
     [[nodiscard]] bool executeRegion(
         const XECCompiledProgram& program,
         const XECCanonicalKernelPlan& canonical,
@@ -82,8 +87,6 @@ public:
         uint32_t regionIndex,
         XECMachineState& state) const noexcept;
 
-    /// Single-context dispatchless execution with canonical live-ins pinned in
-    /// host locals/registers. Unsupported regions fall back to replicated-8.
     [[nodiscard]] XECExecutionResult execute(
         const XECCompiledProgram& program,
         const XECCanonicalKernelPlan& canonical,
@@ -92,9 +95,6 @@ public:
         XECMachineState& state,
         uint64_t instructionBudget) const;
 
-    /// Two-context persistent-SoA execution. On NEON hosts the same canonical
-    /// kernel operates directly on two 64-bit lanes while keeping temporaries in
-    /// vector registers for the complete covered region.
     [[nodiscard]] XECCanonicalAOTPackedResult executePackedPair(
         const XECCompiledProgram& program,
         const XECCanonicalKernelPlan& canonical,
