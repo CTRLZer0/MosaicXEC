@@ -76,7 +76,6 @@ typedef struct MosaicXECJITRegion {
     uint64_t generation;
 } MosaicXECJITRegion;
 
-/// Stable C mirror of one XIR instruction. This remains ordinary data.
 typedef struct MosaicXECXIRInstruction {
     uint32_t opcode;
     uint32_t destination;
@@ -85,7 +84,6 @@ typedef struct MosaicXECXIRInstruction {
     uint64_t immediate;
 } MosaicXECXIRInstruction;
 
-/// Stable C mirror of XECMachineState for low-friction emulator integration.
 typedef struct MosaicXECMachineState {
     uint64_t registers[32];
     uint64_t program_counter;
@@ -111,8 +109,12 @@ typedef struct MosaicXECPreparedProgramStats {
 typedef struct MosaicXECExecutionTelemetry {
     uint8_t tier;
     uint64_t canonical_instructions;
+    uint64_t dispatchless_instructions;
+    uint64_t replicated_instructions;
     uint64_t fallback_instructions;
     uint32_t canonical_entries;
+    uint32_t dispatchless_entries;
+    uint32_t replicated_entries;
     uint32_t fallback_segments;
 } MosaicXECExecutionTelemetry;
 
@@ -130,17 +132,12 @@ int MosaicXECJITUnregister(void* base, size_t length);
 int MosaicXECJITLookup(const void* address, MosaicXECJITRegion* region);
 uint8_t MosaicXECJITHostProtection(uint8_t guest_protection);
 
-/// JIT-style publish/call migration API. Publish performs validation and all
-/// reusable planning once; the returned handle contains no host code address.
 int MosaicXECJITPublishXIR(const MosaicXECXIRInstruction* instructions,
                            size_t instruction_count,
                            uint32_t boundary_live_register_mask,
                            MosaicXECJITProgramHandle* program,
                            MosaicXECPreparedProgramStats* stats);
 
-/// Optionally binds a prepared program to the logical executable region that
-/// owns its guest code. Dirty/protection/release mutations automatically
-/// invalidate bound handles, matching ordinary JIT code-cache expectations.
 int MosaicXECJITBindProgram(MosaicXECJITProgramHandle program,
                             const void* guest_address);
 
