@@ -138,6 +138,12 @@ int MosaicXECJITPublishXIR(const MosaicXECXIRInstruction* instructions,
                            MosaicXECJITProgramHandle* program,
                            MosaicXECPreparedProgramStats* stats);
 
+/// Optionally binds a prepared program to the logical executable region that
+/// owns its guest code. Dirty/protection/release mutations automatically
+/// invalidate bound handles, matching ordinary JIT code-cache expectations.
+int MosaicXECJITBindProgram(MosaicXECJITProgramHandle program,
+                            const void* guest_address);
+
 int MosaicXECJITExecuteProgram(MosaicXECJITProgramHandle program,
                                void* memory,
                                size_t memory_size,
