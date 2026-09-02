@@ -106,6 +106,7 @@ typedef struct MosaicXECPreparedProgramStats {
     uint32_t canonical_enabled_regions;
     uint32_t maximum_parallel_width;
     uint32_t prepared_trace_segments;
+    uint32_t trace_resident_register_mask;
     uint8_t execution_plan_cache_hit;
 } MosaicXECPreparedProgramStats;
 
@@ -121,6 +122,8 @@ typedef struct MosaicXECExecutionTelemetry {
     uint32_t dispatchless_entries;
     uint32_t replicated_entries;
     uint32_t fallback_segments;
+    uint32_t resident_register_mask;
+    uint32_t resident_flushes;
 } MosaicXECExecutionTelemetry;
 
 int MosaicXECJITActivate(void);
