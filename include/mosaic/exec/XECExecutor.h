@@ -8,6 +8,7 @@
  * bounded superinstructions and predecoded straight-line regions. No runtime
  * CPU machine code is generated.
  * Changelog:
+ * - 2026-09-02: add per-execution sparse guest-memory baseline execution.
  * - 2026-09-01: add optional guarded memoized execution tier.
  * - 2026-09-01: add session-unique plan identity for guarded memoization.
  * - 2026-09-01: expose optimized region live sets for guarded result caching.
@@ -23,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include <mosaic/exec/XECGuestMemory.h>
 #include <mosaic/exec/XIR.h>
 
 namespace mosaic::exec {
@@ -105,10 +107,19 @@ public:
 
 class XECCPUExecutor {
 public:
-    /// Baseline optimized executor. Kept separate so memoization can always be
-    /// benchmarked against the same stable non-memoized implementation.
+    /// Baseline optimized executor for a contiguous zero-based memory span.
+    /// Kept untouched as the performance reference for existing workloads.
     [[nodiscard]] XECExecutionResult execute(const XECCompiledProgram& program,
                                              std::span<std::byte> memory,
+                                             XECMachineState& state,
+                                             uint64_t instructionBudget) const;
+
+    /// Correctness-first guest-addressed execution path. Sparse/MMIO runtimes can
+    /// supply callbacks while a directly mapped aperture remains callback-free.
+    /// This overload intentionally executes scalar XIR until memory-aware fast
+    /// tiers gain their own explicit contracts.
+    [[nodiscard]] XECExecutionResult execute(const XECCompiledProgram& program,
+                                             XECGuestMemory memory,
                                              XECMachineState& state,
                                              uint64_t instructionBudget) const;
 
