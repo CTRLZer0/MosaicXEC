@@ -18,6 +18,8 @@ else()
     set(MOSAICXEC_THINLTO_VALUE 0)
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(mosaicxec_core
     src/XIRAnalysis.cpp
     src/XIRRegisterUsage.cpp
@@ -37,6 +39,7 @@ add_library(mosaicxec_core
     src/XECCanonicalKernelPlan.cpp
     src/XECCanonicalAOTExecutor.cpp
     src/XECCanonicalBatchExecutor.cpp
+    src/XECCanonicalMacroLane.cpp
     src/XECCanonicalCoverage.cpp
     src/XECExecutionEngine.cpp
     src/XECVectorState.cpp
@@ -67,6 +70,7 @@ target_compile_features(mosaicxec_core PUBLIC cxx_std_20)
 target_include_directories(mosaicxec_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
+target_link_libraries(mosaicxec_core PUBLIC Threads::Threads)
 
 if(MOSAICXEC_BUILD_METAL)
     add_library(mosaicxec_metal
@@ -188,6 +192,7 @@ if(MOSAICXEC_BUILD_BENCHMARKS)
     mosaicxec_add_benchmark(mosaicxec-packed-pair-bench tools/xec-packed-pair-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-canonical-aot-bench tools/xec-canonical-aot-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-canonical-batch-bench tools/xec-canonical-batch-bench/main.cpp)
+    mosaicxec_add_benchmark(mosaicxec-canonical-macro-bench tools/xec-canonical-macro-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-native-reference-bench tools/xec-native-reference-bench/main.cpp)
     mosaicxec_add_benchmark(mosaicxec-mixed-trace-bench tools/xec-mixed-trace-bench/main.cpp)
 
@@ -223,6 +228,7 @@ if(MOSAICXEC_BUILD_TESTS)
     mosaicxec_add_contract(mosaicxec_vector_kernel_contracts tests/vector_kernel_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_canonical_kernel_plan_contracts tests/canonical_kernel_plan_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_canonical_aot_executor_contracts tests/canonical_aot_executor_contracts.cpp)
+    mosaicxec_add_contract(mosaicxec_canonical_macro_lane_contracts tests/canonical_macro_lane_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_canonical_coverage_contracts tests/canonical_coverage_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_execution_engine_contracts tests/execution_engine_contracts.cpp)
     mosaicxec_add_contract(mosaicxec_jit_bridge_program_contracts tests/jit_bridge_program_contracts.cpp)
