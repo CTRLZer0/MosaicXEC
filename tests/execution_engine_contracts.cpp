@@ -55,12 +55,14 @@ int main() {
          .enableCanonicalAOT = true,
          .enableDispatchlessWaves = true,
          .enablePreparedTraceFastPath = true,
+         .enableTraceRegisterResidency = true,
          .fallbackSliceInstructions = 8}));
     assert(prepared.valid());
     assert(prepared.stats().canonicalEnabledRegions == 2);
     assert(prepared.stats().canonicalCoveredOperations == 64);
     assert(prepared.stats().traceFastInstructions == 5);
     assert(prepared.stats().preparedTraceSegments == 3);
+    assert(prepared.stats().traceResidentRegisterMask == 0x3U);
 
     std::array<std::byte, 8> expectedMemory{};
     std::array<std::byte, 8> actualMemory{};
@@ -100,6 +102,8 @@ int main() {
     assert(telemetry.fallbackInstructions == 0);
     assert(telemetry.replicatedInstructions == 0);
     assert(telemetry.dispatchlessInstructions == 0);
+    assert(telemetry.residentRegisterMask == 0x3U);
+    assert(telemetry.residentFlushes == 1);
 
     // A memory fault in the prepared five-op segment must reproduce baseline
     // PC/step/status and partial register effects exactly.
@@ -124,6 +128,8 @@ int main() {
     assert(faultActual.registers[9] == faultExpected.registers[9]);
     assert(faultTelemetry.traceFastInstructions == 1);
     assert(faultTelemetry.fallbackInstructions == 0);
+    assert(faultTelemetry.residentRegisterMask == 0x3U);
+    assert(faultTelemetry.residentFlushes == 0);
 
     // The facade must remain correct when all experimental fast paths are disabled.
     XECPreparedProgram conservative;
@@ -133,6 +139,7 @@ int main() {
          .enableCanonicalAOT = false,
          .enableDispatchlessWaves = false,
          .enablePreparedTraceFastPath = false,
+         .enableTraceRegisterResidency = false,
          .fallbackSliceInstructions = 0}));
     XECMachineState conservativeState{};
     conservativeState.registers[0] = 0x123456789ULL;
