@@ -12,8 +12,6 @@
 #include <cstdint>
 #include <limits>
 
-#pragma STDC FENV_ACCESS ON
-
 namespace mosaic::exec {
 
 enum class XECFPException : std::uint32_t {
