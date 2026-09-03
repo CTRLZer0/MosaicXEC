@@ -56,6 +56,7 @@ enum class XIRValidationError : uint8_t {
     InvalidOpcode,
     InvalidRegister,
     InvalidBranchTarget,
+    InvalidImmediate,
 };
 
 struct XIRValidationResult {

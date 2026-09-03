@@ -55,6 +55,20 @@ enum class XIROpcode : uint32_t {
     SetNotEqual,
     SetLessUnsigned,
     SetLessSigned,
+
+    // Guest-neutral scalar IEEE-754 default-profile operations. FP32 consumes
+    // and produces the low 32 raw bits of an XIR register; FP64 consumes the
+    // complete 64-bit raw value. The immediate field is reserved and must be 0.
+    // Dynamic guest rounding modes / sticky exception flags are intentionally
+    // outside this first contract and must remain frontend fallback boundaries.
+    FPAdd32,
+    FPSub32,
+    FPMul32,
+    FPDiv32,
+    FPAdd64,
+    FPSub64,
+    FPMul64,
+    FPDiv64,
 };
 
 struct XIRInstruction {

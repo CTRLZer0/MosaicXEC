@@ -5,6 +5,7 @@
 
 #include <mosaic/exec/XECAdaptiveScheduler.h>
 #include <mosaic/exec/XECBatchGeometry.h>
+#include <mosaic/exec/XECScalarFP.h>
 #include <mosaic/exec/XIRAnalysis.h>
 #include <mosaic/exec/XIRDataflow.h>
 #include <mosaic/exec/XIRLiveness.h>
@@ -30,6 +31,45 @@ int main() {
     const auto dataflow = buildRegisterDataflowPlan(arithmetic);
     assert(dataflow.succeeded());
     assert(dataflow.plan.maximumParallelWidth >= 2);
+
+    const std::vector<XIRInstruction> scalarFP{
+        op(XIROpcode::FPAdd32, 2, 0, 1),
+        op(XIROpcode::FPMul32, 3, 2, 1),
+        op(XIROpcode::FPDiv64, 4, 5, 6),
+    };
+    assert(validateXIR(scalarFP).valid());
+    const auto fpAccess = xirInstructionAccess(scalarFP[0]);
+    assert(fpAccess.validOpcode && fpAccess.validRegisters);
+    assert(fpAccess.readRegisterMask == ((uint32_t{1} << 0U) | (uint32_t{1} << 1U)));
+    assert(fpAccess.writeRegisterMask == (uint32_t{1} << 2U));
+    const auto fpProfile = analyzeXIR(scalarFP);
+    assert(fpProfile.arithmeticOps == scalarFP.size());
+    assert(fpProfile.invalidOpcodes == 0U);
+
+    const std::vector<XIRInstruction> invalidFPImmediate{
+        op(XIROpcode::FPAdd32, 2, 0, 1, 1U),
+    };
+    const auto invalidFP = validateXIR(invalidFPImmediate);
+    assert(invalidFP.error == XIRValidationError::InvalidImmediate);
+    assert(invalidFP.instructionIndex == 0U);
+
+    // Default-profile scalar FP is specified in raw IEEE-754 bits. These
+    // contracts deliberately avoid guest-specific status flags/rounding modes.
+    assert(XECScalarFP::add32(0x3FC00000U, 0x40100000U) == 0x40700000U); // 1.5 + 2.25 = 3.75
+    assert(XECScalarFP::sub32(0x3FC00000U, 0x40100000U) == 0xBF400000U); // -0.75
+    assert(XECScalarFP::mul32(0x3FC00000U, 0x40100000U) == 0x40580000U); // 3.375
+    assert(XECScalarFP::div32(0x3FC00000U, 0x40100000U) == 0x3F2AAAABU);
+    assert(XECScalarFP::mul32(0x80000000U, 0x40000000U) == 0x80000000U); // -0 * 2 = -0
+    assert(XECScalarFP::add32(0x7FA12345U, 0x3F800000U) == XECScalarFP::kCanonicalNaN32);
+    assert(XECScalarFP::sub32(0x7F800000U, 0x7F800000U) == XECScalarFP::kCanonicalNaN32);
+    assert(XECScalarFP::div32(0x00000000U, 0x00000000U) == XECScalarFP::kCanonicalNaN32);
+
+    assert(XECScalarFP::add64(0x3FF8000000000000ULL, 0x4002000000000000ULL) == 0x400E000000000000ULL);
+    assert(XECScalarFP::sub64(0x3FF8000000000000ULL, 0x4002000000000000ULL) == 0xBFE8000000000000ULL);
+    assert(XECScalarFP::mul64(0x3FF8000000000000ULL, 0x4002000000000000ULL) == 0x400B000000000000ULL);
+    assert(XECScalarFP::div64(0x3FF8000000000000ULL, 0x4002000000000000ULL) == 0x3FE5555555555555ULL);
+    assert(XECScalarFP::add64(0x7FF0000000000001ULL, 0x3FF0000000000000ULL) == XECScalarFP::kCanonicalNaN64);
+    assert(XECScalarFP::div64(0x0000000000000000ULL, 0x0000000000000000ULL) == XECScalarFP::kCanonicalNaN64);
 
     const std::vector<XIRInstruction> deadWrite{
         op(XIROpcode::MoveImmediate, 0, 0, 0, 1),
@@ -68,9 +108,6 @@ int main() {
     assert(batch12.vectorizedContexts == 8 && batch12.vectorCount == 4 &&
            batch12.scalarTailContexts == 4);
 
-    // CPU shape evidence compares normalized real work. This specifically guards
-    // against collapsing x3 and x4 into the same context bucket or choosing x4
-    // merely because it completes more contexts per dispatch.
     XECAdaptiveScheduler scheduler({
         .costModel = {
             .explorationAfterExecutions = 1,
