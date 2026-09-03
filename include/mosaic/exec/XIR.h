@@ -68,7 +68,7 @@ enum class XIROpcode : uint32_t {
     FPMul64,
     FPDiv64,
 
-    // Correctness-profile binary32 addition for frontends that also need IEEE
+    // Correctness-profile binary32 operations for frontends that also need IEEE
     // cumulative exception state. Result bits are written to `destination`.
     // `immediate & 31` names a second XIR register whose low exception-mask
     // bits are OR-accumulated, making several guest FP instructions share one
@@ -79,6 +79,9 @@ enum class XIROpcode : uint32_t {
     // substitution, no traps. This matches the architectural IEEE default
     // environment and is intentionally narrower than any guest FP control word.
     FPAdd32Checked,
+    FPSub32Checked,
+    FPMul32Checked,
+    FPDiv32Checked,
 };
 
 struct XIRInstruction {
