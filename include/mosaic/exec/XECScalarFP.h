@@ -23,6 +23,13 @@ enum class XECFPException : std::uint32_t {
     InputDenormal = 1U << 5U,
 };
 
+enum class XECCheckedFP32Operation : std::uint8_t {
+    Add = 0,
+    Subtract,
+    Multiply,
+    Divide,
+};
+
 struct XECCheckedFP32Result {
     std::uint32_t bits = 0;
     std::uint32_t exceptions = 0;
@@ -32,10 +39,10 @@ struct XECCheckedFP32Result {
 /// Scalar-FP execution profiles used by XIR.
 ///
 /// The original FP*32/FP*64 operations are a deliberately simple canonical-NaN
-/// profile. `add32Checked` is the first correctness profile: IEEE binary32,
-/// round-to-nearest/ties-to-even, gradual underflow, payload-preserving NaNs and
-/// sticky exception reporting. It exists separately so guest frontends do not
-/// have to smuggle ISA-specific control/status words into MosaicXEC.
+/// profile. The checked binary32 operations are the correctness profile used by
+/// guest frontends that also own architectural sticky exception state: IEEE
+/// binary32, round-to-nearest/ties-to-even, gradual underflow, payload-preserving
+/// NaNs and explicit exception reporting. Guest control words remain outside XEC.
 struct XECScalarFP {
     static constexpr std::uint32_t kCanonicalNaN32 = 0x7FC00000U;
     static constexpr std::uint64_t kCanonicalNaN64 = 0x7FF8000000000000ULL;
@@ -92,17 +99,58 @@ struct XECScalarFP {
         return binary64(lhs, rhs, [](double a, double b) { return a / b; });
     }
 
-    // Returns valid=false if the host cannot provide an isolated IEEE floating
-    // environment. Callers must fail closed instead of silently losing sticky
-    // status in that case.
     [[nodiscard]] static XECCheckedFP32Result add32Checked(
         std::uint32_t lhs, std::uint32_t rhs) noexcept {
+        return binary32Checked(lhs, rhs, XECCheckedFP32Operation::Add);
+    }
+
+    [[nodiscard]] static XECCheckedFP32Result sub32Checked(
+        std::uint32_t lhs, std::uint32_t rhs) noexcept {
+        return binary32Checked(lhs, rhs, XECCheckedFP32Operation::Subtract);
+    }
+
+    [[nodiscard]] static XECCheckedFP32Result mul32Checked(
+        std::uint32_t lhs, std::uint32_t rhs) noexcept {
+        return binary32Checked(lhs, rhs, XECCheckedFP32Operation::Multiply);
+    }
+
+    [[nodiscard]] static XECCheckedFP32Result div32Checked(
+        std::uint32_t lhs, std::uint32_t rhs) noexcept {
+        return binary32Checked(lhs, rhs, XECCheckedFP32Operation::Divide);
+    }
+
+private:
+    [[nodiscard]] static constexpr std::uint32_t exceptionBit(
+        XECFPException exception) noexcept {
+        return static_cast<std::uint32_t>(exception);
+    }
+
+    [[nodiscard]] static constexpr std::uint32_t mapHostExceptions(int raised) noexcept {
+        std::uint32_t exceptions = 0;
+        if ((raised & FE_INVALID) != 0)
+            exceptions |= exceptionBit(XECFPException::Invalid);
+        if ((raised & FE_DIVBYZERO) != 0)
+            exceptions |= exceptionBit(XECFPException::DivideByZero);
+        if ((raised & FE_OVERFLOW) != 0)
+            exceptions |= exceptionBit(XECFPException::Overflow);
+        if ((raised & FE_UNDERFLOW) != 0)
+            exceptions |= exceptionBit(XECFPException::Underflow);
+        if ((raised & FE_INEXACT) != 0)
+            exceptions |= exceptionBit(XECFPException::Inexact);
+        return exceptions;
+    }
+
+    // Returns valid=false if the host cannot provide an isolated IEEE floating
+    // environment. Signalling NaNs are handled before host arithmetic so their
+    // payload is preserved deterministically; qNaNs propagate in operand order.
+    [[nodiscard]] static XECCheckedFP32Result binary32Checked(
+        std::uint32_t lhs,
+        std::uint32_t rhs,
+        XECCheckedFP32Operation operation) noexcept {
         static_assert(sizeof(float) == sizeof(std::uint32_t));
         static_assert(std::numeric_limits<float>::is_iec559,
                       "checked MosaicXEC FP32 requires IEC 60559/IEEE-754 float");
 
-        // Non-default-NaN profile: signalling NaNs take priority and are quieted
-        // while raising Invalid; otherwise the first quiet NaN is propagated.
         if (isSignalingNaN32(lhs)) {
             return {
                 .bits = lhs | 0x00400000U,
@@ -122,20 +170,6 @@ struct XECScalarFP {
         if (isNaN32(rhs))
             return {.bits = rhs, .exceptions = 0, .valid = true};
 
-        // +inf + -inf is invalid and produces the profile's default quiet NaN.
-        if (isInfinity32(lhs) && isInfinity32(rhs) &&
-            ((lhs ^ rhs) & 0x80000000U) != 0U) {
-            return {
-                .bits = kCanonicalNaN32,
-                .exceptions = exceptionBit(XECFPException::Invalid),
-                .valid = true,
-            };
-        }
-
-        // Save and isolate the thread-local host FP environment. The checked
-        // profile always executes in RN/ties-even with traps masked. Volatile
-        // operands force a real host operation so sticky exception flags can be
-        // sampled before the caller's environment is restored exactly.
         std::fenv_t saved{};
         if (std::feholdexcept(&saved) != 0)
             return {};
@@ -146,44 +180,39 @@ struct XECScalarFP {
 
         volatile float a = std::bit_cast<float>(lhs);
         volatile float b = std::bit_cast<float>(rhs);
-        volatile float value = a + b;
+        volatile float value = 0.0F;
+        switch (operation) {
+        case XECCheckedFP32Operation::Add:
+            value = a + b;
+            break;
+        case XECCheckedFP32Operation::Subtract:
+            value = a - b;
+            break;
+        case XECCheckedFP32Operation::Multiply:
+            value = a * b;
+            break;
+        case XECCheckedFP32Operation::Divide:
+            value = a / b;
+            break;
+        }
+
         const int raised = std::fetestexcept(
             FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT);
-        const std::uint32_t bits = std::bit_cast<std::uint32_t>(
+        std::uint32_t bits = std::bit_cast<std::uint32_t>(
             static_cast<float>(value));
         if (std::fesetenv(&saved) != 0)
             return {};
+
+        // Invalid arithmetic with non-NaN operands (0*inf, 0/0, inf/inf,
+        // inf-inf, ...) has no payload source. Make its result deterministic.
+        if (isNaN32(bits))
+            bits = kCanonicalNaN32;
 
         return {
             .bits = bits,
             .exceptions = mapHostExceptions(raised),
             .valid = true,
         };
-    }
-
-private:
-    [[nodiscard]] static constexpr std::uint32_t exceptionBit(
-        XECFPException exception) noexcept {
-        return static_cast<std::uint32_t>(exception);
-    }
-
-    [[nodiscard]] static constexpr bool isInfinity32(std::uint32_t bits) noexcept {
-        return (bits & 0x7FFFFFFFU) == 0x7F800000U;
-    }
-
-    [[nodiscard]] static constexpr std::uint32_t mapHostExceptions(int raised) noexcept {
-        std::uint32_t exceptions = 0;
-        if ((raised & FE_INVALID) != 0)
-            exceptions |= exceptionBit(XECFPException::Invalid);
-        if ((raised & FE_DIVBYZERO) != 0)
-            exceptions |= exceptionBit(XECFPException::DivideByZero);
-        if ((raised & FE_OVERFLOW) != 0)
-            exceptions |= exceptionBit(XECFPException::Overflow);
-        if ((raised & FE_UNDERFLOW) != 0)
-            exceptions |= exceptionBit(XECFPException::Underflow);
-        if ((raised & FE_INEXACT) != 0)
-            exceptions |= exceptionBit(XECFPException::Inexact);
-        return exceptions;
     }
 
     template<class Operation>
