@@ -9,6 +9,7 @@
  * bookkeeping out of the per-XIR path. Fully constant pure regions collapse to
  * final register patches. No runtime CPU machine code is generated.
  * Changelog:
+ * - 2026-09-03: add guest-neutral scalar FP32/FP64 correctness execution.
  * - 2026-09-02: add exact scalar semantics for guest-neutral narrow memory,
  *   multiply, arithmetic shift, rotate and value-producing compare primitives.
  * - 2026-09-01: add validated pure-region fusion and constant-region collapse.
@@ -23,6 +24,7 @@
 #include <type_traits>
 #include <vector>
 
+#include <mosaic/exec/XECScalarFP.h>
 #include <mosaic/exec/XIRAnalysis.h>
 
 namespace mosaic::exec {
@@ -151,6 +153,31 @@ void beginInstruction(XECMachineState& state, uint64_t pc) noexcept {
     }
 }
 
+[[nodiscard]] uint64_t executeScalarFP(XIROpcode opcode,
+                                       uint64_t lhs,
+                                       uint64_t rhs) noexcept {
+    switch (opcode) {
+        case XIROpcode::FPAdd32:
+            return XECScalarFP::add32(static_cast<uint32_t>(lhs), static_cast<uint32_t>(rhs));
+        case XIROpcode::FPSub32:
+            return XECScalarFP::sub32(static_cast<uint32_t>(lhs), static_cast<uint32_t>(rhs));
+        case XIROpcode::FPMul32:
+            return XECScalarFP::mul32(static_cast<uint32_t>(lhs), static_cast<uint32_t>(rhs));
+        case XIROpcode::FPDiv32:
+            return XECScalarFP::div32(static_cast<uint32_t>(lhs), static_cast<uint32_t>(rhs));
+        case XIROpcode::FPAdd64:
+            return XECScalarFP::add64(lhs, rhs);
+        case XIROpcode::FPSub64:
+            return XECScalarFP::sub64(lhs, rhs);
+        case XIROpcode::FPMul64:
+            return XECScalarFP::mul64(lhs, rhs);
+        case XIROpcode::FPDiv64:
+            return XECScalarFP::div64(lhs, rhs);
+        default:
+            return 0;
+    }
+}
+
 [[nodiscard]] const char* validationDiagnostic(XIRValidationError error) noexcept {
     switch (error) {
         case XIRValidationError::None: return "";
@@ -158,6 +185,7 @@ void beginInstruction(XECMachineState& state, uint64_t pc) noexcept {
         case XIRValidationError::InvalidOpcode: return "XIR program contains an invalid opcode";
         case XIRValidationError::InvalidRegister: return "XIR program contains an invalid register";
         case XIRValidationError::InvalidBranchTarget: return "XIR program contains an invalid branch target";
+        case XIRValidationError::InvalidImmediate: return "XIR program contains an invalid reserved immediate";
     }
     return "XIR validation failed";
 }
@@ -308,6 +336,14 @@ void executePureRegion(const XECCompiledProgram& program,
             case XIROpcode::SetNotEqual:
             case XIROpcode::SetLessUnsigned:
             case XIROpcode::SetLessSigned:
+            case XIROpcode::FPAdd32:
+            case XIROpcode::FPSub32:
+            case XIROpcode::FPMul32:
+            case XIROpcode::FPDiv32:
+            case XIROpcode::FPAdd64:
+            case XIROpcode::FPSub64:
+            case XIROpcode::FPMul64:
+            case XIROpcode::FPDiv64:
                 break;
         }
     }
@@ -386,6 +422,24 @@ void executeConstantRegion(const XECCompiledProgram& program,
                 return false;
             }
             state.registers[op.destination] = executeGuestBinary(
+                static_cast<XIROpcode>(op.opcode),
+                state.registers[op.source0], state.registers[op.source1]);
+            return true;
+        }
+        case XIROpcode::FPAdd32:
+        case XIROpcode::FPSub32:
+        case XIROpcode::FPMul32:
+        case XIROpcode::FPDiv32:
+        case XIROpcode::FPAdd64:
+        case XIROpcode::FPSub64:
+        case XIROpcode::FPMul64:
+        case XIROpcode::FPDiv64: {
+            if (!validRegister(op.destination) || !validRegister(op.source0) ||
+                !validRegister(op.source1)) {
+                setStatus(state, XECStatus::InvalidRegister);
+                return false;
+            }
+            state.registers[op.destination] = executeScalarFP(
                 static_cast<XIROpcode>(op.opcode),
                 state.registers[op.source0], state.registers[op.source1]);
             return true;
