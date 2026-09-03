@@ -9,6 +9,7 @@
  * bookkeeping out of the per-XIR path. Fully constant pure regions collapse to
  * final register patches. No runtime CPU machine code is generated.
  * Changelog:
+ * - 2026-09-03: generalize checked FP32 binary execution for guest workloads.
  * - 2026-09-03: add checked FP32 addition with sticky IEEE status output.
  * - 2026-09-03: add guest-neutral scalar FP32/FP64 correctness execution.
  * - 2026-09-02: add exact scalar semantics for guest-neutral narrow memory,
@@ -179,6 +180,20 @@ void beginInstruction(XECMachineState& state, uint64_t pc) noexcept {
     }
 }
 
+[[nodiscard]] XECCheckedFP32Result executeCheckedFP32(XIROpcode opcode,
+                                                       uint64_t lhs,
+                                                       uint64_t rhs) noexcept {
+    const auto a = static_cast<uint32_t>(lhs);
+    const auto b = static_cast<uint32_t>(rhs);
+    switch (opcode) {
+        case XIROpcode::FPAdd32Checked: return XECScalarFP::add32Checked(a, b);
+        case XIROpcode::FPSub32Checked: return XECScalarFP::sub32Checked(a, b);
+        case XIROpcode::FPMul32Checked: return XECScalarFP::mul32Checked(a, b);
+        case XIROpcode::FPDiv32Checked: return XECScalarFP::div32Checked(a, b);
+        default: return {};
+    }
+}
+
 [[nodiscard]] const char* validationDiagnostic(XIRValidationError error) noexcept {
     switch (error) {
         case XIRValidationError::None: return "";
@@ -346,6 +361,9 @@ void executePureRegion(const XECCompiledProgram& program,
             case XIROpcode::FPMul64:
             case XIROpcode::FPDiv64:
             case XIROpcode::FPAdd32Checked:
+            case XIROpcode::FPSub32Checked:
+            case XIROpcode::FPMul32Checked:
+            case XIROpcode::FPDiv32Checked:
                 break;
         }
     }
@@ -446,7 +464,10 @@ void executeConstantRegion(const XECCompiledProgram& program,
                 state.registers[op.source0], state.registers[op.source1]);
             return true;
         }
-        case XIROpcode::FPAdd32Checked: {
+        case XIROpcode::FPAdd32Checked:
+        case XIROpcode::FPSub32Checked:
+        case XIROpcode::FPMul32Checked:
+        case XIROpcode::FPDiv32Checked: {
             const auto statusRegister = static_cast<uint32_t>(op.immediate & 31U);
             if (!validRegister(op.destination) || !validRegister(op.source0) ||
                 !validRegister(op.source1) || !validRegister(statusRegister) ||
@@ -454,9 +475,9 @@ void executeConstantRegion(const XECCompiledProgram& program,
                 setStatus(state, XECStatus::InvalidRegister);
                 return false;
             }
-            const auto checked = XECScalarFP::add32Checked(
-                static_cast<uint32_t>(state.registers[op.source0]),
-                static_cast<uint32_t>(state.registers[op.source1]));
+            const auto checked = executeCheckedFP32(
+                static_cast<XIROpcode>(op.opcode),
+                state.registers[op.source0], state.registers[op.source1]);
             if (!checked.valid) {
                 setStatus(state, XECStatus::BackendFailure);
                 return false;
