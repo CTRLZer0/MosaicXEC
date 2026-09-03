@@ -56,6 +56,18 @@ void hashWord(uint64_t& hash, uint64_t value) noexcept {
     }
 }
 
+[[nodiscard]] bool isCheckedScalarFP32(XIROpcode opcode) noexcept {
+    switch (opcode) {
+        case XIROpcode::FPAdd32Checked:
+        case XIROpcode::FPSub32Checked:
+        case XIROpcode::FPMul32Checked:
+        case XIROpcode::FPDiv32Checked:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] constexpr uint32_t checkedFPStatusRegister(
     const XIRInstruction& instruction) noexcept {
     return static_cast<uint32_t>(instruction.immediate & 31U);
@@ -79,7 +91,10 @@ XIRInstructionAccess xirInstructionAccess(const XIRInstruction& instruction) noe
         case XIROpcode::FPAdd32: case XIROpcode::FPSub32: case XIROpcode::FPMul32: case XIROpcode::FPDiv32:
         case XIROpcode::FPAdd64: case XIROpcode::FPSub64: case XIROpcode::FPMul64: case XIROpcode::FPDiv64:
             read(instruction.source0); read(instruction.source1); write(instruction.destination); access.dataflowEligible = true; break;
-        case XIROpcode::FPAdd32Checked: {
+        case XIROpcode::FPAdd32Checked:
+        case XIROpcode::FPSub32Checked:
+        case XIROpcode::FPMul32Checked:
+        case XIROpcode::FPDiv32Checked: {
             const auto status = checkedFPStatusRegister(instruction);
             read(instruction.source0);
             read(instruction.source1);
@@ -123,7 +138,7 @@ XIRValidationResult validateXIR(std::span<const XIRInstruction> program) noexcep
         const auto opcode = static_cast<XIROpcode>(instruction.opcode);
         if (opcode == XIROpcode::BranchIf && instruction.immediate >= program.size()) return invalid(XIRValidationError::InvalidBranchTarget, index);
         if (isSimpleScalarFP(opcode) && instruction.immediate != 0U) return invalid(XIRValidationError::InvalidImmediate, index);
-        if (opcode == XIROpcode::FPAdd32Checked && (instruction.immediate & ~uint64_t{31}) != 0U)
+        if (isCheckedScalarFP32(opcode) && (instruction.immediate & ~uint64_t{31}) != 0U)
             return invalid(XIRValidationError::InvalidImmediate, index);
     }
     return {};
@@ -148,7 +163,7 @@ XIREffect effectsForInstruction(const XIRInstruction& instruction) noexcept {
         case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
         case XIROpcode::FPAdd32: case XIROpcode::FPSub32: case XIROpcode::FPMul32: case XIROpcode::FPDiv32:
         case XIROpcode::FPAdd64: case XIROpcode::FPSub64: case XIROpcode::FPMul64: case XIROpcode::FPDiv64:
-        case XIROpcode::FPAdd32Checked:
+        case XIROpcode::FPAdd32Checked: case XIROpcode::FPSub32Checked: case XIROpcode::FPMul32Checked: case XIROpcode::FPDiv32Checked:
         case XIROpcode::CompareEqual:
             effects = effects | XIREffect::MayTrap; break;
         case XIROpcode::BranchIf: effects = effects | XIREffect::ControlFlow | XIREffect::MayTrap; break;
@@ -174,7 +189,7 @@ XIRProgramProfile analyzeXIR(std::span<const XIRInstruction> program) {
                 case XIROpcode::Multiply: case XIROpcode::ShiftRightArithmetic: case XIROpcode::RotateRight32:
                 case XIROpcode::FPAdd32: case XIROpcode::FPSub32: case XIROpcode::FPMul32: case XIROpcode::FPDiv32:
                 case XIROpcode::FPAdd64: case XIROpcode::FPSub64: case XIROpcode::FPMul64: case XIROpcode::FPDiv64:
-                case XIROpcode::FPAdd32Checked:
+                case XIROpcode::FPAdd32Checked: case XIROpcode::FPSub32Checked: case XIROpcode::FPMul32Checked: case XIROpcode::FPDiv32Checked:
                     ++profile.arithmeticOps; break;
                 case XIROpcode::SetEqual: case XIROpcode::SetNotEqual: case XIROpcode::SetLessUnsigned: case XIROpcode::SetLessSigned:
                 case XIROpcode::CompareEqual:

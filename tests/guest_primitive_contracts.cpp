@@ -155,10 +155,6 @@ int main() {
     assertSame(fpBaseline, fpPrepared);
     assert(fpTelemetry.fallbackInstructions >= 9U);
 
-    // Checked FP32 addition keeps a single block-local sticky-status register.
-    // Start with an inexact 1.0 + 2^-25, then add +inf + -inf to accumulate
-    // Invalid without erasing Inexact. A qNaN payload is propagated in DN=0
-    // profile while an sNaN is quieted and also raises Invalid.
     constexpr uint32_t kStatusRegister = 20U;
     const std::array checkedFP = {
         op(XIROpcode::MoveImmediate, kStatusRegister, 0, 0, 0U),
@@ -196,10 +192,44 @@ int main() {
     assertSame(checkedBaseline, checkedPrepared);
     assert(checkedTelemetry.fallbackInstructions >= 6U);
 
-    // Upper immediate bits are reserved: only the status-register index lives
-    // in bits 0..4 of FPAdd32Checked.
+    // Workload checked operations share one sticky register. This sequence
+    // mirrors what a VMLA lowering needs: checked multiply feeds checked add in
+    // the same prepared program. Division also proves the distinct DZ status.
+    const std::array checkedWorkload = {
+        op(XIROpcode::MoveImmediate, kStatusRegister, 0, 0, 0U),
+        op(XIROpcode::MoveImmediate, 0, 0, 0, 0x3FC00000U),       // 1.5
+        op(XIROpcode::MoveImmediate, 1, 0, 0, 0x40000000U),       // 2.0
+        op(XIROpcode::FPMul32Checked, 2, 0, 1, kStatusRegister),  // 3.0
+        op(XIROpcode::FPSub32Checked, 3, 2, 0, kStatusRegister),  // 1.5
+        op(XIROpcode::FPAdd32Checked, 4, 3, 0, kStatusRegister),  // 3.0
+        op(XIROpcode::FPDiv32Checked, 5, 2, 1, kStatusRegister),  // 1.5
+        op(XIROpcode::MoveImmediate, 6, 0, 0, 0U),
+        op(XIROpcode::FPDiv32Checked, 7, 0, 6, kStatusRegister),  // +inf, DZ
+        op(XIROpcode::MoveImmediate, 8, 0, 0, 0x7F800000U),
+        op(XIROpcode::FPMul32Checked, 9, 6, 8, kStatusRegister),  // 0*inf -> Invalid
+        op(XIROpcode::Halt),
+    };
+
+    const auto workloadBaseline = runBaseline(checkedWorkload);
+    assert(workloadBaseline.status == XECStatus::Halted);
+    assert(workloadBaseline.state.registers[2] == 0x40400000U);
+    assert(workloadBaseline.state.registers[3] == 0x3FC00000U);
+    assert(workloadBaseline.state.registers[4] == 0x40400000U);
+    assert(workloadBaseline.state.registers[5] == 0x3FC00000U);
+    assert(workloadBaseline.state.registers[7] == 0x7F800000U);
+    assert(workloadBaseline.state.registers[9] == XECScalarFP::kCanonicalNaN32);
+    const uint32_t workloadSticky =
+        static_cast<uint32_t>(XECFPException::Invalid) |
+        static_cast<uint32_t>(XECFPException::DivideByZero);
+    assert(workloadBaseline.state.registers[kStatusRegister] == workloadSticky);
+
+    XECPreparedExecutionTelemetry workloadTelemetry{};
+    const auto workloadPrepared = runPrepared(checkedWorkload, workloadTelemetry);
+    assertSame(workloadBaseline, workloadPrepared);
+    assert(workloadTelemetry.fallbackInstructions >= 6U);
+
     const std::array invalidCheckedImmediate = {
-        op(XIROpcode::FPAdd32Checked, 2, 0, 1, uint64_t{1} << 8U),
+        op(XIROpcode::FPMul32Checked, 2, 0, 1, uint64_t{1} << 8U),
         op(XIROpcode::Halt),
     };
     assert(!validateXIR(invalidCheckedImmediate).valid());
