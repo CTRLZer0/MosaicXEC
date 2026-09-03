@@ -117,13 +117,8 @@ int main() {
     XECPreparedExecutionTelemetry telemetry{};
     const auto prepared = runPrepared(program, telemetry);
     assertSame(baseline, prepared);
-    // New primitives are valid prepared XIR, but intentionally execute through
-    // the correctness fallback until optimized tiers gain explicit support.
     assert(telemetry.fallbackInstructions != 0);
 
-    // Scalar FP is deliberately not admitted into pure/constant regions yet.
-    // The correctness baseline is the semantic authority and prepared execution
-    // must reach the exact same raw IEEE-754 register bits through fallback.
     const std::array fpProgram = {
         op(XIROpcode::MoveImmediate, 0, 0, 0, 0x3FC00000U),       // 1.5f
         op(XIROpcode::MoveImmediate, 1, 0, 0, 0x40100000U),       // 2.25f
@@ -160,8 +155,55 @@ int main() {
     assertSame(fpBaseline, fpPrepared);
     assert(fpTelemetry.fallbackInstructions >= 9U);
 
-    // Width-specific range validation must reject a 16-bit access that begins
-    // on the final byte; it must not over-read or partially mutate memory.
+    // Checked FP32 addition keeps a single block-local sticky-status register.
+    // Start with an inexact 1.0 + 2^-25, then add +inf + -inf to accumulate
+    // Invalid without erasing Inexact. A qNaN payload is propagated in DN=0
+    // profile while an sNaN is quieted and also raises Invalid.
+    constexpr uint32_t kStatusRegister = 20U;
+    const std::array checkedFP = {
+        op(XIROpcode::MoveImmediate, kStatusRegister, 0, 0, 0U),
+        op(XIROpcode::MoveImmediate, 0, 0, 0, 0x3F800000U),       // 1.0
+        op(XIROpcode::MoveImmediate, 1, 0, 0, 0x33000000U),       // 2^-25
+        op(XIROpcode::FPAdd32Checked, 2, 0, 1, kStatusRegister),
+        op(XIROpcode::MoveImmediate, 3, 0, 0, 0x7F800000U),       // +inf
+        op(XIROpcode::MoveImmediate, 4, 0, 0, 0xFF800000U),       // -inf
+        op(XIROpcode::FPAdd32Checked, 5, 3, 4, kStatusRegister),
+        op(XIROpcode::MoveImmediate, 6, 0, 0, 0x7FC12345U),       // qNaN payload
+        op(XIROpcode::FPAdd32Checked, 7, 6, 0, kStatusRegister),
+        op(XIROpcode::MoveImmediate, 8, 0, 0, 0x7F812345U),       // sNaN payload
+        op(XIROpcode::FPAdd32Checked, 9, 8, 0, kStatusRegister),
+        op(XIROpcode::MoveImmediate, 10, 0, 0, 0x7F7FFFFFU),      // max finite
+        op(XIROpcode::FPAdd32Checked, 11, 10, 10, kStatusRegister),
+        op(XIROpcode::Halt),
+    };
+
+    const auto checkedBaseline = runBaseline(checkedFP);
+    assert(checkedBaseline.status == XECStatus::Halted);
+    assert(checkedBaseline.state.registers[2] == 0x3F800000U);
+    assert(checkedBaseline.state.registers[5] == XECScalarFP::kCanonicalNaN32);
+    assert(checkedBaseline.state.registers[7] == 0x7FC12345U);
+    assert(checkedBaseline.state.registers[9] == 0x7FC12345U);
+    assert(checkedBaseline.state.registers[11] == 0x7F800000U);
+
+    const uint32_t expectedSticky =
+        static_cast<uint32_t>(XECFPException::Invalid) |
+        static_cast<uint32_t>(XECFPException::Overflow) |
+        static_cast<uint32_t>(XECFPException::Inexact);
+    assert(checkedBaseline.state.registers[kStatusRegister] == expectedSticky);
+
+    XECPreparedExecutionTelemetry checkedTelemetry{};
+    const auto checkedPrepared = runPrepared(checkedFP, checkedTelemetry);
+    assertSame(checkedBaseline, checkedPrepared);
+    assert(checkedTelemetry.fallbackInstructions >= 6U);
+
+    // Upper immediate bits are reserved: only the status-register index lives
+    // in bits 0..4 of FPAdd32Checked.
+    const std::array invalidCheckedImmediate = {
+        op(XIROpcode::FPAdd32Checked, 2, 0, 1, uint64_t{1} << 8U),
+        op(XIROpcode::Halt),
+    };
+    assert(!validateXIR(invalidCheckedImmediate).valid());
+
     const std::array outOfBounds = {
         op(XIROpcode::MoveImmediate, 0, 0, 0, 63),
         op(XIROpcode::Load16, 1, 0, 0, 0),
