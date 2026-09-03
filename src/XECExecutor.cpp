@@ -9,6 +9,7 @@
  * bookkeeping out of the per-XIR path. Fully constant pure regions collapse to
  * final register patches. No runtime CPU machine code is generated.
  * Changelog:
+ * - 2026-09-03: add checked FP32 addition with sticky IEEE status output.
  * - 2026-09-03: add guest-neutral scalar FP32/FP64 correctness execution.
  * - 2026-09-02: add exact scalar semantics for guest-neutral narrow memory,
  *   multiply, arithmetic shift, rotate and value-producing compare primitives.
@@ -344,6 +345,7 @@ void executePureRegion(const XECCompiledProgram& program,
             case XIROpcode::FPSub64:
             case XIROpcode::FPMul64:
             case XIROpcode::FPDiv64:
+            case XIROpcode::FPAdd32Checked:
                 break;
         }
     }
@@ -442,6 +444,25 @@ void executeConstantRegion(const XECCompiledProgram& program,
             state.registers[op.destination] = executeScalarFP(
                 static_cast<XIROpcode>(op.opcode),
                 state.registers[op.source0], state.registers[op.source1]);
+            return true;
+        }
+        case XIROpcode::FPAdd32Checked: {
+            const auto statusRegister = static_cast<uint32_t>(op.immediate & 31U);
+            if (!validRegister(op.destination) || !validRegister(op.source0) ||
+                !validRegister(op.source1) || !validRegister(statusRegister) ||
+                statusRegister == op.destination) {
+                setStatus(state, XECStatus::InvalidRegister);
+                return false;
+            }
+            const auto checked = XECScalarFP::add32Checked(
+                static_cast<uint32_t>(state.registers[op.source0]),
+                static_cast<uint32_t>(state.registers[op.source1]));
+            if (!checked.valid) {
+                setStatus(state, XECStatus::BackendFailure);
+                return false;
+            }
+            state.registers[op.destination] = checked.bits;
+            state.registers[statusRegister] |= checked.exceptions;
             return true;
         }
         case XIROpcode::Load8:
