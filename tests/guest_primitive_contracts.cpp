@@ -8,6 +8,7 @@
 
 #include <mosaic/exec/XECExecutionEngine.h>
 #include <mosaic/exec/XECExecutor.h>
+#include <mosaic/exec/XECScalarFP.h>
 
 using namespace mosaic::exec;
 
@@ -119,6 +120,45 @@ int main() {
     // New primitives are valid prepared XIR, but intentionally execute through
     // the correctness fallback until optimized tiers gain explicit support.
     assert(telemetry.fallbackInstructions != 0);
+
+    // Scalar FP is deliberately not admitted into pure/constant regions yet.
+    // The correctness baseline is the semantic authority and prepared execution
+    // must reach the exact same raw IEEE-754 register bits through fallback.
+    const std::array fpProgram = {
+        op(XIROpcode::MoveImmediate, 0, 0, 0, 0x3FC00000U),       // 1.5f
+        op(XIROpcode::MoveImmediate, 1, 0, 0, 0x40100000U),       // 2.25f
+        op(XIROpcode::FPAdd32, 2, 0, 1),                          // 3.75f
+        op(XIROpcode::FPSub32, 3, 1, 0),                          // 0.75f
+        op(XIROpcode::FPMul32, 4, 0, 1),                          // 3.375f
+        op(XIROpcode::FPDiv32, 5, 1, 0),                          // 1.5f
+        op(XIROpcode::MoveImmediate, 6, 0, 0, 0x3FF8000000000000ULL), // 1.5
+        op(XIROpcode::MoveImmediate, 7, 0, 0, 0x4000000000000000ULL), // 2.0
+        op(XIROpcode::FPAdd64, 8, 6, 7),                          // 3.5
+        op(XIROpcode::FPSub64, 9, 7, 6),                          // 0.5
+        op(XIROpcode::FPMul64, 10, 6, 7),                         // 3.0
+        op(XIROpcode::FPDiv64, 11, 7, 6),                         // 4/3
+        op(XIROpcode::MoveImmediate, 12, 0, 0, 0x7FC01234U),
+        op(XIROpcode::FPAdd32, 13, 12, 0),
+        op(XIROpcode::Halt),
+    };
+
+    const auto fpBaseline = runBaseline(fpProgram);
+    assert(fpBaseline.status == XECStatus::Halted);
+    assert(fpBaseline.state.registers[2] == 0x40700000U);
+    assert(fpBaseline.state.registers[3] == 0x3F400000U);
+    assert(fpBaseline.state.registers[4] == 0x40580000U);
+    assert(fpBaseline.state.registers[5] == 0x3FC00000U);
+    assert(fpBaseline.state.registers[8] == 0x400C000000000000ULL);
+    assert(fpBaseline.state.registers[9] == 0x3FE0000000000000ULL);
+    assert(fpBaseline.state.registers[10] == 0x4008000000000000ULL);
+    assert(fpBaseline.state.registers[11] == XECScalarFP::div64(
+        0x4000000000000000ULL, 0x3FF8000000000000ULL));
+    assert(fpBaseline.state.registers[13] == XECScalarFP::kCanonicalNaN32);
+
+    XECPreparedExecutionTelemetry fpTelemetry{};
+    const auto fpPrepared = runPrepared(fpProgram, fpTelemetry);
+    assertSame(fpBaseline, fpPrepared);
+    assert(fpTelemetry.fallbackInstructions >= 9U);
 
     // Width-specific range validation must reject a 16-bit access that begins
     // on the final byte; it must not over-read or partially mutate memory.
