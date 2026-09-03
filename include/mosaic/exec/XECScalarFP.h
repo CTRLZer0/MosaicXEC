@@ -13,13 +13,33 @@
 
 namespace mosaic::exec {
 
-/// First scalar-FP execution profile used by XIR FP*32/FP*64 instructions.
+enum class XECFPException : std::uint32_t {
+    Invalid = 1U << 0U,
+    DivideByZero = 1U << 1U,
+    Overflow = 1U << 2U,
+    Underflow = 1U << 3U,
+    Inexact = 1U << 4U,
+    InputDenormal = 1U << 5U,
+};
+
+[[nodiscard]] constexpr std::uint32_t operator|(XECFPException lhs,
+                                                 XECFPException rhs) noexcept {
+    return static_cast<std::uint32_t>(lhs) | static_cast<std::uint32_t>(rhs);
+}
+
+struct XECCheckedFP32Result {
+    std::uint32_t bits = 0;
+    std::uint32_t exceptions = 0;
+    bool valid = false;
+};
+
+/// Scalar-FP execution profiles used by XIR.
 ///
-/// Registers carry raw IEEE-754 bit patterns. Operations use the host IEC559
-/// binary32/binary64 implementation under its default rounding environment and
-/// canonicalize every NaN result. Guest-specific dynamic rounding modes,
-/// denormal flushing and architectural exception/status flags are deliberately
-/// not represented by this profile; frontends requiring them must fail closed.
+/// The original FP*32/FP*64 operations are a deliberately simple canonical-NaN
+/// profile. `add32Checked` is the first correctness profile: IEEE binary32,
+/// round-to-nearest/ties-to-even, gradual underflow, payload-preserving NaNs and
+/// sticky exception reporting. It exists separately so guest frontends do not
+/// have to smuggle ISA-specific control/status words into MosaicXEC.
 struct XECScalarFP {
     static constexpr std::uint32_t kCanonicalNaN32 = 0x7FC00000U;
     static constexpr std::uint64_t kCanonicalNaN64 = 0x7FF8000000000000ULL;
@@ -29,9 +49,17 @@ struct XECScalarFP {
                (bits & 0x007FFFFFU) != 0U;
     }
 
+    [[nodiscard]] static constexpr bool isSignalingNaN32(std::uint32_t bits) noexcept {
+        return isNaN32(bits) && (bits & 0x00400000U) == 0U;
+    }
+
     [[nodiscard]] static constexpr bool isNaN64(std::uint64_t bits) noexcept {
         return (bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
                (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL;
+    }
+
+    [[nodiscard]] static constexpr bool isSubnormal32(std::uint32_t bits) noexcept {
+        return (bits & 0x7F800000U) == 0U && (bits & 0x007FFFFFU) != 0U;
     }
 
     [[nodiscard]] static std::uint32_t add32(std::uint32_t lhs,
@@ -67,6 +95,12 @@ struct XECScalarFP {
                                              std::uint64_t rhs) noexcept {
         return binary64(lhs, rhs, [](double a, double b) { return a / b; });
     }
+
+    // Returns valid=false if the host cannot provide an isolated IEEE floating
+    // environment. Callers must fail closed instead of silently losing sticky
+    // status in that case.
+    [[nodiscard]] static XECCheckedFP32Result add32Checked(
+        std::uint32_t lhs, std::uint32_t rhs) noexcept;
 
 private:
     template<class Operation>
